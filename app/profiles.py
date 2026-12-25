@@ -311,17 +311,18 @@ def _add_one(data: dict, inner: str, index: dict, lib: dict, replace: bool, repo
              keep=None) -> None:
     """Flatten one preset and store it in the library (or note why not)."""
     name = data["name"]
-    kind = classify(data, inner)
-    if kind is None:
-        # A parent-only preset (e.g. a base) may also lack type hints; keep it as base.
-        report["skipped"].append({"name": name, "reason": "unknown preset type"})
-        return
     try:
         full = flatten(data, index)
     except ValueError as e:
         report["skipped"].append({"name": name, "reason": str(e)})
         if "wasn't found" in str(e) and name not in lib["pending"]:
             lib["pending"].append(name)          # retried after later uploads
+        return
+    # A small user preset may hold only a few changed settings, so its type is
+    # often only clear from its parents: classify the flattened result too.
+    kind = classify(data, inner) or classify(full, inner)
+    if kind is None:
+        report["skipped"].append({"name": name, "reason": "unknown preset type"})
         return
     if keep is not None and not keep(kind, name, full):
         report["hidden"] = report.get("hidden", 0) + 1   # kept as a parent only
@@ -464,6 +465,7 @@ def list_profiles() -> dict:
                 "label": meta.get("label") or name,
                 "note": meta.get("note", ""),
                 "tested": meta.get("tested"),
+                "reset_to_default": meta.get("reset_to_default", []),
                 # Handy facts for the picker, when present in the preset.
                 "material": _first(data.get("filament_type")),
                 "layer_height": _first(data.get("layer_height")),
@@ -536,6 +538,16 @@ def mark_tested(kind: str, name: str, ok: bool, message: str = "") -> None:
         if meta is not None:
             meta["tested"] = {"ok": ok, "message": message[:300],
                               "at": datetime.datetime.now().isoformat(timespec="minutes")}
+            save_library(lib)
+
+
+def note_reset(kind: str, name: str, keys: list) -> None:
+    """Record which settings were reset to OrcaSlicer's defaults, for the profile's note."""
+    with _lock:
+        lib = load_library()
+        meta = lib.get(kind, {}).get(name)
+        if meta is not None:
+            meta["reset_to_default"] = sorted(set(meta.get("reset_to_default", [])) | set(keys))
             save_library(lib)
 
 

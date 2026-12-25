@@ -274,6 +274,24 @@ async def send(job_id: str, request: Request):
     return {"ok": True, "result": result}
 
 
+@app.post("/api/jobs/{job_id}/fix")
+def fix(job_id: str):
+    """Slicing failed on refused settings: reset them in the profiles and slice again."""
+    try:
+        return jobs.fix_and_retry(job_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/jobs/{job_id}/log")
+def job_log(job_id: str):
+    from fastapi.responses import PlainTextResponse
+    try:
+        return PlainTextResponse(jobs.log_text(job_id))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
 @app.post("/api/jobs/{job_id}/release")
 def release(job_id: str):
     try:

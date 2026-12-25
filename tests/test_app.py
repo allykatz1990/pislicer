@@ -366,3 +366,27 @@ def test_tidy_keeps_users_own_presets():
     client.post("/api/profiles/prune", json={"printers": ["VX S1 0.4 nozzle"], "dry_run": False})
     procs = {p["name"] for p in client.get("/api/profiles").json()["process"]}
     assert "My ASA tuned" in procs
+
+
+def test_refused_setting_is_named_and_fixed(monkeypatch):
+    """Orca error -18: the page names the setting, and Fix resets it and slices again."""
+    weird = {"name": "SN odd process", "inherits": "0.20mm Standard @Acme", "from": "User",
+             "sn_only_speed": "999"}
+    client.post("/api/profiles/upload", files={"file": ("w.json", json.dumps(weird).encode())})
+    monkeypatch.setenv("FAKE_ORCA_REJECT", "sn_only_speed")
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                        "machine": "VX S1 0.4 nozzle", "process": "SN odd process",
+                                        "filament": "VX Generic PETG"})
+    assert r.status_code == 200, r.text
+    job = wait_job(r.json()["job"])
+    assert job["status"] == "failed"
+    assert job["rejected"][0]["key"] == "sn_only_speed"
+    assert "sn_only_speed" in job["error"]
+    assert "Param values" in client.get(f"/api/jobs/{job['id']}/log").text
+    fix = client.post(f"/api/jobs/{job['id']}/fix").json()
+    assert fix["fixed"] == [{"key": "sn_only_speed", "profile": "SN odd process"}]
+    again = wait_job(fix["job"])
+    assert again["status"] == "done", again
+    prof = [p for p in client.get("/api/profiles").json()["process"] if p["name"] == "SN odd process"][0]
+    assert prof["reset_to_default"] == ["sn_only_speed"]

@@ -14,6 +14,16 @@ if "--help" in args:
     print("OrcaSlicer-2.5.4 command line"); sys.exit(0)
 if "--repetitions" in args and os.environ.get("FAKE_ORCA_NO_REPS"):
     print("error: --repetitions not supported", file=sys.stderr); sys.exit(1)
+# FAKE_ORCA_REJECT=key: behave like Orca refusing a setting value (error -18),
+# but only while that key is still in one of the loaded profiles.
+bad = os.environ.get("FAKE_ORCA_REJECT")
+if bad:
+    files = args[args.index("--load-settings") + 1].split(";") + [args[args.index("--load-filaments") + 1]]
+    if any(bad in json.loads(pathlib.Path(f).read_text()) for f in files):
+        print("Param values in 3mf/config error: ", file=sys.stderr)
+        print(f"[2026-12-25 22:33:25] [error] {bad}: value 999 out of range [0, 100]", file=sys.stderr)
+        print("run found error, return -18, exit...", file=sys.stderr)
+        sys.exit(238)
 out = pathlib.Path(args[args.index("--outputdir") + 1])
 models = [a for a in args if a.endswith((".stl", ".3mf"))]
 copies = int(args[args.index("--repetitions") + 1]) if "--repetitions" in args else len(models)

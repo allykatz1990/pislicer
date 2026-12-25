@@ -302,7 +302,16 @@ function jobCard(job) {
       <div class="muted small">${esc(job.model_name)} · ${job.copies} cop${job.copies > 1 ? "ies" : "y"}${secs ? ` · ${secs}s` : ""}</div></div>`;
   }
   if (job.status === "failed") {
-    return `<div class="card"><b class="err">Slicing failed</b><p class="err small">${esc(job.error)}</p></div>`;
+    const bad = job.rejected || [];
+    return `<div class="card"><b class="err">Slicing failed</b>
+      ${bad.length ? `
+        <p class="small">OrcaSlicer refused ${bad.length === 1 ? "this setting" : "these settings"} from your profiles
+          (usually a value from another slicer that OrcaSlicer doesn't allow):</p>
+        <ul class="small">${bad.map((b) => `<li><b>${esc(b.key)}</b>${b.reason ? ` <span class="muted">${esc(b.reason)}</span>` : ""}</li>`).join("")}</ul>
+        <button class="btn primary big" data-act="fix">Use OrcaSlicer's default for ${bad.length === 1 ? "it" : "them"} and slice again</button>
+        <p class="muted small">This changes the stored profile; the old copy is kept in the Pi's trash folder.</p>`
+      : `<p class="err small">${esc(job.error)}</p>`}
+      <a class="small" href="/api/jobs/${job.id}/log" target="_blank">Show the slicer's log</a></div>`;
   }
   const st = job.stats || {};
   const fitNote = st.objects && st.objects < job.copies
@@ -337,6 +346,11 @@ function wireJobCard(job, box) {
     const act = b.dataset.act;
     try {
       if (act === "release") { await api(`/jobs/${job.id}/release`, { json: {} }); watchJob(job.id, box); }
+      if (act === "fix") {
+        const r = await api(`/jobs/${job.id}/fix`, { json: {} });
+        toast(`Reset ${r.fixed.map((f) => f.key).join(", ")} to OrcaSlicer's default. Slicing again…`);
+        watchJob(r.job, box);
+      }
       if (act === "share") {
         // Android's share sheet with the file attached: hand it to Files, a USB drive app, etc.
         const blob = await (await fetch(`/api/jobs/${job.id}/download`)).blob();
@@ -387,6 +401,7 @@ async function renderProfiles() {
         </div>
         ${p.note ? `<div class="muted small">${esc(p.note)}</div>` : ""}
         ${p.tested && !p.tested.ok ? `<div class="err small">${esc(p.tested.message)}</div>` : ""}
+        ${(p.reset_to_default || []).length ? `<div class="muted small">Using OrcaSlicer's default for: ${esc(p.reset_to_default.join(", "))}</div>` : ""}
         <div class="row" style="margin-top:8px">
           <button class="btn sm" data-a="rename" data-k="${kind}" data-n="${esc(p.name)}">Rename</button>
           <button class="btn sm" data-a="note" data-k="${kind}" data-n="${esc(p.name)}">Note</button>

@@ -131,12 +131,47 @@ def slice_model(model: pathlib.Path, out_dir: pathlib.Path, machine: pathlib.Pat
 
     (out_dir / "orca.log").write_text(log)
     if code != 0 or gcode is None:
-        raise RuntimeError(_explain(log, code))
+        raise SliceError(_explain(log, code), rejected_settings(log))
     return {"gcode": gcode, "log": log, "method": method}
+
+
+class SliceError(RuntimeError):
+    """Slicing failed. .rejected lists settings Orca refused, if that was the cause."""
+    def __init__(self, message: str, rejected=None):
+        super().__init__(message)
+        self.rejected = rejected or []
+
+
+def rejected_settings(log: str) -> list[dict]:
+    """
+    Settings OrcaSlicer refused while checking the profiles (its error -18,
+    "Param values in 3mf/config error"). Orca prints one "name: reason" line per
+    bad setting between that heading and "run found error". Profiles converted
+    from another slicer (like Anycubic Slicer Next) can carry a value mainline
+    Orca doesn't allow.
+    """
+    out, inside = [], False
+    for line in log.splitlines():
+        text = line.strip()
+        if "param values in 3mf/config error" in text.lower():
+            inside = True
+            continue
+        if not inside:
+            continue
+        if "run found error" in text.lower():
+            break
+        m = re.match(r"^(?:\[[^\]]*\]\s*)*([a-z][a-z0-9_]*)\s*:\s*(.*)$", text)
+        if m:
+            out.append({"key": m.group(1), "reason": m.group(2).strip()[:200]})
+    return out[:30]
 
 
 def _explain(log: str, code: int) -> str:
     """Pick the most useful lines out of Orca's output for the page."""
+    bad = rejected_settings(log)
+    if bad:
+        return ("OrcaSlicer refused these settings from your profiles: "
+                + "; ".join(f"{b['key']} ({b['reason']})" if b["reason"] else b["key"] for b in bad))
     lines = [l.strip() for l in log.splitlines() if l.strip()]
     useful = [l for l in lines if re.search(r"error|fail|invalid|not found|cannot|can't", l, re.I)]
     text = "\n".join((useful or lines)[-8:])

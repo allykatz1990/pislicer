@@ -173,7 +173,8 @@ def _process(job_id: str) -> None:
             filament=filament, copies=job["copies"],
             extra_args=options.to_args(job["options"]))
     except RuntimeError as e:
-        _update(job_id, status="failed", error=str(e), finished=time.time())
+        _update(job_id, status="failed", error=str(e), finished=time.time(),
+                rejected=getattr(e, "rejected", []))
         _report_test(job, False, str(e))
         return
 
@@ -226,6 +227,51 @@ def release_held(job_id: str) -> dict:
     if job.get("status") != "held":
         raise ValueError("That job isn't waiting on warnings")
     return _update(job_id, status="done")
+
+
+def fix_and_retry(job_id: str) -> dict:
+    """
+    For a job that failed because OrcaSlicer refused some settings: remove those
+    settings from the stored printer/process/filament profiles (so Orca uses its
+    own default for each), keep the old files in trash/, and queue the same job
+    again. Returns {"job": new id, "fixed": [{key, profile}]}.
+    """
+    job = read(job_id)
+    bad = [b["key"] for b in job.get("rejected") or []]
+    if not bad:
+        raise ValueError("That job didn't fail on refused settings")
+    fixed = []
+    for kind in ("machine", "process", "filament"):
+        name = job[kind]
+        try:
+            path = profiles.path_for(kind, name)
+        except ValueError:
+            continue
+        data = json.loads(path.read_text())
+        keys = [k for k in bad if k in data]
+        if not keys:
+            continue
+        backup = config.PROFILES_DIR / "trash" / f"{path.stem}.before-fix-{int(time.time())}.json"
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(path, backup)                      # the old version stays recoverable
+        for k in keys:
+            data.pop(k)
+            fixed.append({"key": k, "profile": name})
+        path.write_text(json.dumps(data, indent=2))
+        profiles.note_reset(kind, name, keys)
+    if not fixed:
+        raise ValueError("Those settings weren't found in the profiles this job used")
+    model = _job_dir(job_id) / job["model_file"]
+    new_id = create(model, job["model_name"], job["copies"], job["machine"], job["process"],
+                    None if job.get("spool") else job["filament"],
+                    (job.get("spool") or {}).get("id"), job.get("options") or {})
+    return {"job": new_id, "fixed": fixed}
+
+
+def log_text(job_id: str) -> str:
+    """OrcaSlicer's own output for a job, for troubleshooting."""
+    path = _job_dir(job_id) / "out" / "orca.log"
+    return path.read_text() if path.exists() else "No slicer log for this job (it may not have started)."
 
 
 def gcode_path(job_id: str) -> pathlib.Path:
