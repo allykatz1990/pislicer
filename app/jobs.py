@@ -1,0 +1,262 @@
+"""
+jobs.py: the slice queue.
+
+A small Pi should only ever run one slicer at a time, so every slice goes into
+a queue and one background worker handles them in order. The phone asks this
+app for the job's status every couple of seconds; nothing ever polls the printer.
+
+Each job lives in DATA_DIR/jobs/<id>/ with job.json (status and results), the
+model, the per-job filament profile, Orca's log and the finished G-code.
+"""
+import datetime
+import json
+import pathlib
+import queue
+import re
+import shutil
+import threading
+import time
+import traceback
+import uuid
+
+from . import addons, config, options, profiles, slicer
+
+_queue: "queue.Queue[str]" = queue.Queue()
+_lock = threading.Lock()
+
+
+def _job_dir(job_id: str) -> pathlib.Path:
+    if not re.fullmatch(r"[a-f0-9]{10}", job_id):
+        raise ValueError("Bad job id")
+    return config.JOBS_DIR / job_id
+
+
+def read(job_id: str) -> dict:
+    try:
+        return json.loads((_job_dir(job_id) / "job.json").read_text())
+    except FileNotFoundError:
+        raise ValueError("That job doesn't exist (it may have been cleaned up)")
+
+
+def _write(job_id: str, data: dict) -> None:
+    with _lock:
+        path = _job_dir(job_id) / "job.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2))
+        tmp.replace(path)
+
+
+def _update(job_id: str, **changes) -> dict:
+    data = read(job_id)
+    data.update(changes)
+    _write(job_id, data)
+    return data
+
+
+def recent(limit=30) -> list:
+    """Newest jobs first, for the Jobs list."""
+    rows = []
+    for d in config.JOBS_DIR.glob("*/job.json"):
+        try:
+            rows.append(json.loads(d.read_text()))
+        except ValueError:
+            continue
+    rows.sort(key=lambda r: r.get("created", ""), reverse=True)
+    return rows[:limit]
+
+
+def short_name(text: str) -> str:
+    """Printer-friendly file name part: letters, digits, dash, underscore."""
+    s = re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")
+    return s[:28] or "model"
+
+
+# ---------------------------------------------------------------------------
+# Creating a job
+# ---------------------------------------------------------------------------
+
+def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: str,
+           process: str, filament: str | None, spool_id: int | None, opts: dict,
+           test_for: dict | None = None) -> str:
+    """Validate the request, copy the model into a new job folder, and queue it."""
+    copies = max(1, min(int(copies), config.MAX_COPIES))
+    clean_opts = options.clean(opts or {})
+    # Resolve profiles now so a bad choice is reported immediately.
+    machine_path = profiles.path_for("machine", machine)
+    process_path = profiles.path_for("process", process)
+
+    spool = None
+    if spool_id:
+        spool = addons.get_spool(int(spool_id))
+        if spool is None:
+            raise ValueError("That spool wasn't found in Spoolman")
+        filament = filament or spool.get("orca_profile") or _filament_for_material(spool["material"])
+    if not filament:
+        filament = profiles.load_library()["defaults"].get("filament")
+    if not filament:
+        raise ValueError("Pick a filament profile (or link one to the spool in Spoolman)")
+    filament_path = profiles.path_for("filament", filament)
+
+    job_id = uuid.uuid4().hex[:10]
+    jdir = _job_dir(job_id)
+    jdir.mkdir(parents=True)
+    model = jdir / ("model" + upload_path.suffix.lower())
+    shutil.copy(upload_path, model)
+    model = slicer.normalize_model(model)
+
+    stem = short_name(pathlib.Path(original_name).stem)
+    data = {
+        "id": job_id,
+        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        "status": "queued",
+        "model_name": original_name,
+        "model_file": model.name,
+        "copies": copies,
+        "machine": machine, "process": process, "filament": filament,
+        "spool": spool,
+        "options": clean_opts,
+        "paths": {"machine": str(machine_path), "process": str(process_path),
+                  "filament": str(filament_path)},
+        "output_name": f"{stem}_x{copies}_{short_name(process)[:16]}.gcode",
+        # Set when this job is the test slice for a newly uploaded profile.
+        "test_for": test_for,
+    }
+    _write(job_id, data)
+    if not test_for:
+        profiles.remember_options(process, clean_opts)
+    _queue.put(job_id)
+    return job_id
+
+
+def _filament_for_material(material: str) -> str | None:
+    """Your default filament profile for a material, if one matches by name/type."""
+    lib = profiles.list_profiles()
+    for row in lib["filament"]:
+        if (row.get("material") or "").upper() == material.upper():
+            return row["name"]
+    return None
+
+
+def _filament_for_spool(base: pathlib.Path, spool: dict, jdir: pathlib.Path) -> pathlib.Path:
+    """
+    A per-job copy of the filament profile with this spool's colour, density and
+    cost, so the G-code colour, the gram estimate and the cost are right for the
+    spool you picked. Temperatures stay as your tuned profile has them.
+    """
+    data = json.loads(base.read_text())
+    if spool.get("color"):
+        data["filament_colour"] = ["#" + spool["color"].upper()]
+    if spool.get("density"):
+        data["filament_density"] = [str(spool["density"])]
+    if spool.get("cost_per_g"):
+        data["filament_cost"] = [str(round(spool["cost_per_g"] * 1000, 2))]  # Orca: per kg
+    out = jdir / "filament_for_spool.json"
+    out.write_text(json.dumps(data, indent=2))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The worker
+# ---------------------------------------------------------------------------
+
+def _process(job_id: str) -> None:
+    job = _update(job_id, status="slicing", started=time.time())
+    jdir = _job_dir(job_id)
+    p = job["paths"]
+    filament = pathlib.Path(p["filament"])
+    if job.get("spool"):
+        filament = _filament_for_spool(filament, job["spool"], jdir)
+    try:
+        result = slicer.slice_model(
+            model=jdir / job["model_file"], out_dir=jdir / "out",
+            machine=pathlib.Path(p["machine"]), process=pathlib.Path(p["process"]),
+            filament=filament, copies=job["copies"],
+            extra_args=options.to_args(job["options"]))
+    except RuntimeError as e:
+        _update(job_id, status="failed", error=str(e), finished=time.time())
+        _report_test(job, False, str(e))
+        return
+
+    final = jdir / job["output_name"]
+    shutil.move(str(result["gcode"]), final)
+    stats = slicer.read_stats(final, jdir / "out")
+    warnings = slicer.warnings_in(result["log"])
+    spool = job.get("spool") or {}
+    cost = None
+    if stats["grams"] and spool.get("cost_per_g"):
+        cost = round(stats["grams"] * spool["cost_per_g"], 2)
+    enough = None
+    if stats["grams"] and spool.get("left_g") is not None:
+        enough = spool["left_g"] >= stats["grams"]
+
+    status = "done"
+    if job["options"].get("strict") and warnings:
+        status = "held"    # strict mode: show the warnings, hold the download back
+    _update(job_id, status=status, finished=time.time(), stats=stats, cost=cost,
+            spool_enough=enough, warnings=warnings, method=result["method"],
+            gcode=final.name, size=final.stat().st_size)
+    _report_test(job, True, f"Test cube sliced: {stats.get('time') or 'time unknown'}")
+
+
+def _report_test(job: dict, ok: bool, message: str) -> None:
+    """If this was a profile's test slice, record the result on that profile."""
+    t = job.get("test_for")
+    if t:
+        profiles.mark_tested(t["kind"], t["name"], ok, message)
+
+
+def _worker() -> None:
+    while True:
+        job_id = _queue.get()
+        try:
+            _process(job_id)
+        except Exception as e:      # never let one bad job stop the queue
+            try:
+                _update(job_id, status="failed", error=f"Unexpected error: {e}",
+                        trace=traceback.format_exc()[-2000:])
+            except Exception:
+                pass
+        finally:
+            _queue.task_done()
+
+
+def release_held(job_id: str) -> dict:
+    """Strict mode: you read the warnings and chose to keep the G-code anyway."""
+    job = read(job_id)
+    if job.get("status") != "held":
+        raise ValueError("That job isn't waiting on warnings")
+    return _update(job_id, status="done")
+
+
+def gcode_path(job_id: str) -> pathlib.Path:
+    job = read(job_id)
+    if job.get("status") != "done" or not job.get("gcode"):
+        raise ValueError("That job has no finished G-code")
+    return _job_dir(job_id) / job["gcode"]
+
+
+def cleanup() -> None:
+    """Delete jobs and stray uploads older than JOB_KEEP_DAYS."""
+    cutoff = time.time() - config.JOB_KEEP_DAYS * 86400
+    for base in (config.JOBS_DIR, config.UPLOADS_DIR):
+        for d in base.iterdir():
+            if d.is_dir() and d.stat().st_mtime < cutoff:
+                shutil.rmtree(d, ignore_errors=True)
+
+
+def start() -> None:
+    """Start the worker, and re-queue jobs that were waiting when the app stopped."""
+    threading.Thread(target=_worker, daemon=True, name="slice-worker").start()
+    for job in sorted(recent(200), key=lambda j: j.get("created", "")):
+        if job.get("status") in ("queued", "slicing"):
+            _update(job["id"], status="queued")
+            _queue.put(job["id"])
+
+    def janitor():
+        while True:
+            try:
+                cleanup()
+            except Exception:
+                pass
+            time.sleep(3600)
+    threading.Thread(target=janitor, daemon=True, name="cleanup").start()

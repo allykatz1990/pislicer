@@ -1,0 +1,536 @@
+// app.js: the whole phone page. Plain JavaScript, no build step.
+//
+// Tabs: Slice (pick a model, copies, profile, spool, options -> G-code),
+// Jobs (recent slices), Profiles (upload and manage presets), Settings
+// (add-on addresses). Optional add-ons (Spoolman, printer) only appear when
+// /api/features says they answer, so a plain setup never shows errors.
+
+"use strict";
+
+// ---------- small helpers ----------
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+async function api(path, opts = {}) {
+  // JSON in, JSON out. Errors become exceptions with the server's message.
+  const init = { ...opts };
+  if (opts.json !== undefined) {
+    init.method = init.method || "POST";
+    init.headers = { "Content-Type": "application/json" };
+    init.body = JSON.stringify(opts.json);
+  }
+  const r = await fetch("/api" + path, init);
+  if (r.status === 401) { location.href = "/login"; throw new Error("Log in first"); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || `Request failed (${r.status})`);
+  return data;
+}
+
+function toast(msg, isErr = false) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = "toast" + (isErr ? " err" : "");
+  t.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => (t.hidden = true), isErr ? 6000 : 3000);
+}
+
+const fmtG = (g) => (g == null ? "–" : `${Math.round(g * 10) / 10} g`);
+const fmtMoney = (v) => (v == null ? "–" : `$${v.toFixed(2)}`);
+
+// ---------- app state ----------
+const S = {
+  features: { spoolman: {}, printer: {} },
+  profiles: { machine: [], process: [], filament: [], defaults: {} },
+  spools: [],
+  upload: null,          // {upload_id, name, size}
+  copies: 1,
+  machine: null, process: null, filament: null, spoolId: null,
+  opts: {},              // current slice options (see options.py for names)
+  pollTimer: null,
+};
+
+// ---------- tabs ----------
+document.querySelectorAll(".bottom button").forEach((b) => {
+  b.onclick = () => showTab(b.dataset.tab);
+});
+function showTab(name) {
+  document.querySelectorAll(".bottom button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+  document.querySelectorAll(".tab").forEach((t) => (t.hidden = t.id !== "tab-" + name));
+  ({ slice: renderSlice, jobs: renderJobs, profiles: renderProfiles, settings: renderSettings })[name]();
+}
+
+// ---------- start-up ----------
+async function boot() {
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+  await refreshFeatures();
+  await loadProfiles();
+  // Opened from Android's Share sheet: /?upload=<id>
+  const shared = new URLSearchParams(location.search).get("upload");
+  if (shared) {
+    try { S.upload = await api("/upload/" + shared); } catch (e) { toast(e.message, true); }
+    history.replaceState(null, "", "/");
+  }
+  renderSlice();
+}
+
+async function refreshFeatures() {
+  try { S.features = await api("/features"); } catch { /* keep defaults */ }
+  const dots = [];
+  if (S.features.spoolman.configured) dots.push(`<span class="dot ${S.features.spoolman.ok ? "ok" : "bad"}">Spoolman</span>`);
+  if (S.features.printer.configured) dots.push(`<span class="dot ${S.features.printer.ok ? "ok" : "bad"}">Printer</span>`);
+  $("#dots").innerHTML = dots.join("");
+  if (S.features.spoolman.ok) {
+    try { S.spools = await api("/spools"); } catch { S.spools = []; }
+  } else S.spools = [];
+}
+
+async function loadProfiles() {
+  S.profiles = await api("/profiles");
+  const d = S.profiles.defaults || {};
+  const has = (kind, n) => S.profiles[kind].some((p) => p.name === n);
+  if (!has("machine", S.machine)) S.machine = d.machine || S.profiles.machine[0]?.name || null;
+  if (!has("process", S.process)) { S.process = d.process || S.profiles.process[0]?.name || null; await loadRemembered(); }
+  if (!has("filament", S.filament)) S.filament = d.filament || S.profiles.filament[0]?.name || null;
+  // A loaded spool (from SpoolTag/the ACE) is the natural default.
+  if (S.spoolId == null && S.spools.length && S.spools[0].ace_slot) S.spoolId = S.spools[0].id;
+}
+
+async function loadRemembered() {
+  S.opts = {};
+  if (!S.process) return;
+  try { S.opts = await api("/profiles/options/" + encodeURIComponent(S.process)); } catch { S.opts = {}; }
+}
+
+// =====================================================================
+// Slice tab
+// =====================================================================
+function renderSlice() {
+  const el = $("#tab-slice");
+  const P = S.profiles;
+  if (!P.machine.length || !P.process.length || !(P.filament.length || S.spools.length)) {
+    el.innerHTML = `
+      <div class="card">
+        <b>Let's set up your printer first</b>
+        <p class="muted">You need a printer, a print profile and a filament profile. Add them on the Profiles tab:
+        upload presets exported from OrcaSlicer or Anycubic Slicer Next, or pick your printer from OrcaSlicer's list.</p>
+        <button class="btn primary big" id="goProfiles">Open Profiles</button>
+      </div>`;
+    $("#goProfiles").onclick = () => showTab("profiles");
+    return;
+  }
+
+  const o = S.opts;
+  const tri = (key, label) => `
+    <label>${label}
+      <select data-opt="${key}" data-kind="tri">
+        <option value="">Profile's setting</option>
+        <option value="1" ${o[key] === true ? "selected" : ""}>On</option>
+        <option value="0" ${o[key] === false ? "selected" : ""}>Off</option>
+      </select></label>`;
+  const num = (key, label, step, ph) => `
+    <label>${label}<input type="number" inputmode="decimal" step="${step}" data-opt="${key}"
+      value="${o[key] ?? ""}" placeholder="${ph}"></label>`;
+
+  el.innerHTML = `
+    <label class="pick" id="pickLabel">
+      <input type="file" id="file" accept=".stl,.3mf,.obj,.step,.stp,.amf,.txt">
+      ${S.upload ? `<b>${esc(S.upload.name)}</b><span>Tap to choose a different file</span>`
+                 : `<b>Choose a model</b><span>STL, 3MF, OBJ or STEP</span>`}
+    </label>
+
+    <div class="card">
+      <div class="row between">
+        <div><b>Copies</b><div class="muted small">on one plate</div></div>
+        <div class="stepper">
+          <button class="btn" id="minus">−</button><output id="copies">${S.copies}</output><button class="btn" id="plus">+</button>
+        </div>
+      </div>
+    </div>
+
+    ${P.machine.length > 1 ? `<h2>Printer</h2><div class="chips" id="machines">${P.machine.map((m) =>
+      `<button class="chip ${m.name === S.machine ? "on" : ""}" data-name="${esc(m.name)}">${esc(m.label)}</button>`).join("")}</div>` : ""}
+
+    <h2>Print profile</h2>
+    <div class="chips" id="processes">${P.process.map((p) =>
+      `<button class="chip ${p.name === S.process ? "on" : ""}" data-name="${esc(p.name)}">${esc(p.label)}
+        ${p.note ? `<small>${esc(p.note)}</small>` : p.layer_height ? `<small>${esc(p.layer_height)} mm layers</small>` : ""}</button>`).join("")}</div>
+
+    ${S.spools.length ? `
+      <h2>Spool</h2>
+      <div class="chips" id="spools">
+        ${S.spools.slice(0, 40).map((s) => `
+          <button class="chip ${s.id === S.spoolId ? "on" : ""}" data-id="${s.id}">
+            <span class="swatch" style="background:#${esc(s.color || "888")}"></span>${esc(s.vendor)} ${esc(s.material)} ${esc(s.name)}
+            ${s.ace_slot ? `<span class="pill">ACE ${s.ace_slot}</span>` : ""}
+            <small>${s.left_g} g left${s.orca_profile ? "" : " · uses your " + esc(s.material) + " profile"}</small>
+          </button>`).join("")}
+        <button class="chip ${S.spoolId == null ? "on" : ""}" data-id="">No spool<small>pick a filament profile</small></button>
+      </div>` : ""}
+
+    ${!S.spools.length || S.spoolId == null ? `
+      <h2>Filament</h2>
+      <div class="chips" id="filaments">${P.filament.map((f) =>
+        `<button class="chip ${f.name === S.filament ? "on" : ""}" data-name="${esc(f.name)}">${esc(f.label)}</button>`).join("")}</div>` : ""}
+
+    <div class="card">
+      <b>Options</b> <a href="#" id="resetOpts" class="small">Reset to profile</a>
+      <div class="grid2">
+        ${tri("auto_orient", "Auto-orient")}
+        ${tri("supports", "Supports")}
+        ${num("rotate_z", "Rotate (°)", "1", "0")}
+        ${num("scale_pct", "Scale (%)", "1", "100")}
+        ${num("layer_height", "Layer height (mm)", "0.02", "profile")}
+        ${num("infill_pct", "Infill (%)", "1", "profile")}
+        ${num("walls", "Walls", "1", "profile")}
+        ${tri("brim", "Brim")}
+        ${num("brim_mm", "Brim width (mm)", "0.5", "5")}
+      </div>
+      <details>
+        <summary>Advanced</summary>
+        <label><input type="checkbox" data-opt="repair" ${o.repair ? "checked" : ""}> Repair the mesh</label>
+        <label><input type="checkbox" data-opt="ensure_on_bed" ${o.ensure_on_bed ? "checked" : ""}> Keep the model on the bed</label>
+        <label><input type="checkbox" data-opt="strict" ${o.strict ? "checked" : ""}> Strict mode (hold the G-code if the slicer warns)</label>
+        <label><input type="checkbox" data-opt="allow_mix_temp" ${o.allow_mix_temp ? "checked" : ""}> Allow mixed temperatures</label>
+        <label>Any other setting (Orca name and value)</label>
+        <div id="free">${Object.entries(o.free_form || {}).map(([k, v]) => freeRow(k, v)).join("")}</div>
+        <button class="btn sm" id="addFree">Add a setting</button>
+      </details>
+    </div>
+
+    <button class="btn primary big" id="go" ${S.upload ? "" : "disabled"}>Slice</button>
+    <div id="result"></div>`;
+
+  // --- wire up ---
+  $("#file").onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    $("#pickLabel").innerHTML = `<b>Uploading ${esc(f.name)}…</b>`;
+    const fd = new FormData();
+    fd.append("file", f);
+    try {
+      const r = await fetch("/api/upload", { method: "POST", body: fd });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.detail || "Upload failed");
+      S.upload = data;
+    } catch (err) { toast(err.message, true); }
+    renderSlice();
+  };
+  $("#minus").onclick = () => { S.copies = Math.max(1, S.copies - 1); $("#copies").textContent = S.copies; };
+  $("#plus").onclick = () => { S.copies = Math.min(50, S.copies + 1); $("#copies").textContent = S.copies; };
+  el.querySelectorAll("#machines .chip").forEach((b) => b.onclick = () => { S.machine = b.dataset.name; renderSlice(); });
+  el.querySelectorAll("#processes .chip").forEach((b) => b.onclick = async () => {
+    S.process = b.dataset.name; await loadRemembered(); renderSlice();
+  });
+  el.querySelectorAll("#spools .chip").forEach((b) => b.onclick = () => {
+    S.spoolId = b.dataset.id ? +b.dataset.id : null; renderSlice();
+  });
+  el.querySelectorAll("#filaments .chip").forEach((b) => b.onclick = () => { S.filament = b.dataset.name; renderSlice(); });
+  $("#resetOpts").onclick = async (e) => {
+    e.preventDefault();
+    await api("/profiles/forget-options", { json: { name: S.process } });
+    S.opts = {}; renderSlice(); toast("Options reset to the profile");
+  };
+  $("#addFree").onclick = (e) => { e.preventDefault(); $("#free").insertAdjacentHTML("beforeend", freeRow("", "")); };
+  $("#go").onclick = startSlice;
+}
+
+function freeRow(k, v) {
+  return `<div class="grid2 free"><input placeholder="setting, e.g. seam_position" value="${esc(k)}">
+          <input placeholder="value" value="${esc(v)}"></div>`;
+}
+
+function readOptions() {
+  // Collect the options the user set; blank means "use the profile".
+  const o = {};
+  document.querySelectorAll("[data-opt]").forEach((inp) => {
+    const key = inp.dataset.opt;
+    if (inp.type === "checkbox") { if (inp.checked) o[key] = true; return; }
+    if (inp.dataset.kind === "tri") { if (inp.value !== "") o[key] = inp.value === "1"; return; }
+    if (inp.value !== "") o[key] = Number(inp.value);
+  });
+  const free = {};
+  document.querySelectorAll("#free .free").forEach((row) => {
+    const [k, v] = row.querySelectorAll("input");
+    if (k.value.trim()) free[k.value.trim()] = v.value.trim();
+  });
+  if (Object.keys(free).length) o.free_form = free;
+  return o;
+}
+
+async function startSlice() {
+  const btn = $("#go");
+  btn.disabled = true;
+  S.opts = readOptions();
+  try {
+    const { job } = await api("/slice", { json: {
+      upload_id: S.upload.upload_id, copies: S.copies,
+      machine: S.machine, process: S.process,
+      filament: S.spoolId == null ? S.filament : null, spool_id: S.spoolId,
+      options: S.opts,
+    }});
+    watchJob(job, $("#result"));
+  } catch (e) { toast(e.message, true); btn.disabled = false; }
+}
+
+// =====================================================================
+// A job's progress and result card (used by Slice and Jobs tabs)
+// =====================================================================
+function watchJob(id, box) {
+  clearInterval(S.pollTimer);
+  const tick = async () => {
+    let job;
+    try { job = await api("/jobs/" + id); } catch (e) { box.innerHTML = `<div class="card err">${esc(e.message)}</div>`; return; }
+    box.innerHTML = jobCard(job);
+    wireJobCard(job, box);
+    if (!["queued", "slicing"].includes(job.status)) {
+      clearInterval(S.pollTimer);
+      const go = $("#go"); if (go) go.disabled = false;
+    }
+  };
+  tick();
+  S.pollTimer = setInterval(tick, 2000);   // asks the Pi, never the printer
+  box.scrollIntoView({ behavior: "smooth" });
+}
+
+function jobCard(job) {
+  if (job.status === "queued" || job.status === "slicing") {
+    const secs = job.started ? Math.round(Date.now() / 1000 - job.started) : 0;
+    return `<div class="card"><b>${job.status === "queued" ? "Waiting for the slicer…" : "Slicing…"}</b>
+      <div class="progress"><div></div></div>
+      <div class="muted small">${esc(job.model_name)} · ${job.copies} cop${job.copies > 1 ? "ies" : "y"}${secs ? ` · ${secs}s` : ""}</div></div>`;
+  }
+  if (job.status === "failed") {
+    return `<div class="card"><b class="err">Slicing failed</b><p class="err small">${esc(job.error)}</p></div>`;
+  }
+  const st = job.stats || {};
+  const fitNote = st.objects && st.objects < job.copies
+    ? `<p class="warn">${job.copies} asked, ${st.objects} fit on the plate.</p>` : "";
+  const spoolNote = job.spool_enough === false
+    ? `<p class="warn">That spool has ${job.spool.left_g} g left, and this needs ${fmtG(st.grams)}.</p>` : "";
+  const warnBox = (job.warnings || []).length
+    ? `<details ${job.status === "held" ? "open" : ""}><summary>${job.warnings.length} slicer warning(s)</summary>
+         <pre class="small muted">${esc(job.warnings.join("\n"))}</pre></details>` : "";
+  const canShare = !!(navigator.canShare && window.File);
+  const actions = job.status === "held"
+    ? `<p class="warn">Strict mode held this G-code because the slicer warned.</p>
+       <button class="btn primary big" data-act="release">Keep it anyway</button>`
+    : `<a class="btn primary big" style="display:block;text-align:center;text-decoration:none" href="/api/jobs/${job.id}/download" download="${esc(job.gcode)}">Download G-code</a>
+       ${canShare ? `<button class="btn big" data-act="share">Save to…</button>` : ""}
+       ${S.features.printer.ok ? `<div class="row"><button class="btn" style="flex:1" data-act="send">Send to printer</button>
+         <button class="btn" style="flex:1" data-act="print">Send and print</button></div>` : ""}`;
+  return `<div class="card">
+      <b class="okc">Sliced</b> <span class="muted small">${esc(job.gcode || "")}</span>
+      <div class="stats">
+        <div class="stat"><b>${esc(st.time || "–")}</b><span>print time</span></div>
+        <div class="stat"><b>${fmtG(st.grams)}</b><span>filament</span></div>
+        <div class="stat"><b>${st.objects ?? job.copies}</b><span>on the plate</span></div>
+        <div class="stat"><b>${fmtMoney(job.cost)}</b><span>cost</span></div>
+      </div>
+      ${fitNote}${spoolNote}${warnBox}${actions}
+    </div>`;
+}
+
+function wireJobCard(job, box) {
+  box.querySelectorAll("[data-act]").forEach((b) => b.onclick = async () => {
+    const act = b.dataset.act;
+    try {
+      if (act === "release") { await api(`/jobs/${job.id}/release`, { json: {} }); watchJob(job.id, box); }
+      if (act === "share") {
+        // Android's share sheet with the file attached: hand it to Files, a USB drive app, etc.
+        const blob = await (await fetch(`/api/jobs/${job.id}/download`)).blob();
+        const file = new File([blob], job.gcode, { type: "application/octet-stream" });
+        if (navigator.canShare({ files: [file] })) await navigator.share({ files: [file], title: job.gcode });
+        else location.href = `/api/jobs/${job.id}/download`;
+      }
+      if (act === "send") { await api(`/jobs/${job.id}/send`, { json: { start: false } }); toast("Sent to the printer"); }
+      if (act === "print") {
+        if (!confirm("Send this to the printer and start printing now?")) return;
+        await api(`/jobs/${job.id}/send`, { json: { start: true } }); toast("Sent. The print is starting.");
+      }
+    } catch (e) { if (e.name !== "AbortError") toast(e.message, true); }
+  });
+}
+
+// =====================================================================
+// Jobs tab
+// =====================================================================
+async function renderJobs() {
+  const el = $("#tab-jobs");
+  el.innerHTML = `<div class="muted">Loading…</div>`;
+  let rows = [];
+  try { rows = (await api("/jobs")).filter((j) => !j.test_for); } catch (e) { el.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+  if (!rows.length) { el.innerHTML = `<div class="card muted">No slices yet.</div>`; return; }
+  el.innerHTML = `<div class="card list">${rows.map((j) => `
+      <div class="item" data-id="${j.id}">
+        <div class="row between"><b>${esc(j.model_name)}</b><span class="small ${j.status === "failed" ? "err" : "muted"}">${esc(j.status)}</span></div>
+        <div class="muted small">${j.copies} cop${j.copies > 1 ? "ies" : "y"} · ${esc(j.process)} · ${esc((j.created || "").replace("T", " "))}</div>
+      </div>`).join("")}</div><div id="jobDetail"></div>`;
+  el.querySelectorAll(".item").forEach((it) => it.onclick = () => watchJob(it.dataset.id, $("#jobDetail")));
+}
+
+// =====================================================================
+// Profiles tab
+// =====================================================================
+async function renderProfiles() {
+  const el = $("#tab-profiles");
+  await loadProfiles();
+  const P = S.profiles;
+  const section = (kind, title) => `
+    <h2>${title}</h2>
+    <div class="card list">${P[kind].length ? P[kind].map((p) => `
+      <div class="item">
+        <div class="row between">
+          <b>${esc(p.label)}${P.defaults[kind] === p.name ? ' <span class="pill">default</span>' : ""}</b>
+          <span class="small">${p.tested ? (p.tested.ok ? '<span class="okc">tested</span>' : '<span class="err">test failed</span>') : ""}</span>
+        </div>
+        ${p.note ? `<div class="muted small">${esc(p.note)}</div>` : ""}
+        ${p.tested && !p.tested.ok ? `<div class="err small">${esc(p.tested.message)}</div>` : ""}
+        <div class="row" style="margin-top:8px">
+          <button class="btn sm" data-a="rename" data-k="${kind}" data-n="${esc(p.name)}">Rename</button>
+          <button class="btn sm" data-a="note" data-k="${kind}" data-n="${esc(p.name)}">Note</button>
+          ${P.defaults[kind] !== p.name ? `<button class="btn sm" data-a="default" data-k="${kind}" data-n="${esc(p.name)}">Make default</button>` : ""}
+          <button class="btn sm danger" data-a="delete" data-k="${kind}" data-n="${esc(p.name)}">Delete</button>
+        </div>
+      </div>`).join("") : `<div class="muted">None yet.</div>`}</div>`;
+
+  el.innerHTML = `
+    <div class="card">
+      <b>Add profiles</b>
+      <p class="muted small">Export presets from OrcaSlicer or Anycubic Slicer Next (a preset .json, or a bundle .zip),
+        then upload them here. Each new profile gets a quick test slice.</p>
+      <label class="pick"><input type="file" id="presetFile" accept=".json,.zip,.orca_printer,.orca_filament,.bbscfg,.bbsflmt">
+        <b>Upload presets</b><span>JSON or bundle zip</span></label>
+      <label><input type="checkbox" id="replace"> Replace profiles with the same name</label>
+      <label><input type="checkbox" id="asBase"> These are a slicer's built-in profiles (keep them as parents only)</label>
+      <p class="muted small">Anycubic Slicer Next users: upload its built-in Anycubic profile folder (zipped) with that box ticked,
+        then your own presets. Order doesn't matter: presets waiting on a parent finish when it arrives.</p>
+      <div id="report"></div>
+    </div>
+    ${!P.machine.length ? `
+      <div class="card"><b>Or pick your printer from OrcaSlicer's list</b>
+        <input id="printerSearch" placeholder="Search, e.g. Kobra S1">
+        <div id="printerList" class="list small"></div></div>` : ""}
+    ${section("process", "Print profiles")}
+    ${section("filament", "Filament profiles")}
+    ${section("machine", "Printers")}`;
+
+  $("#presetFile").onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    const fd = new FormData();
+    fd.append("file", f);
+    fd.append("replace", $("#replace").checked ? "true" : "false");
+    fd.append("as_base", $("#asBase").checked ? "true" : "false");
+    $("#report").innerHTML = `<p class="muted">Uploading…</p>`;
+    try {
+      const r = await fetch("/api/profiles/upload", { method: "POST", body: fd });
+      const rep = await r.json();
+      if (!r.ok) throw new Error(rep.detail || "Upload failed");
+      $("#report").innerHTML = uploadReport(rep);
+      setTimeout(renderProfiles, 4000);     // test slices finish in the background
+    } catch (err) { $("#report").innerHTML = `<p class="err">${esc(err.message)}</p>`; }
+  };
+
+  el.querySelectorAll("[data-a]").forEach((b) => b.onclick = async () => {
+    const kind = b.dataset.k, name = b.dataset.n, a = b.dataset.a;
+    try {
+      if (a === "rename") {
+        const label = prompt("Button name for this profile", name);
+        if (label == null) return;
+        await api("/profiles/update", { json: { kind, name, label } });
+      } else if (a === "note") {
+        const note = prompt("Short note (e.g. 0.12 layers, 5 walls)", "");
+        if (note == null) return;
+        await api("/profiles/update", { json: { kind, name, note } });
+      } else if (a === "default") {
+        await api("/profiles/update", { json: { kind, name, make_default: true } });
+      } else if (a === "delete") {
+        if (!confirm(`Delete "${name}"? It moves to the trash folder on the Pi.`)) return;
+        await api("/profiles/delete", { json: { kind, name } });
+      }
+      renderProfiles();
+    } catch (e) { toast(e.message, true); }
+  });
+
+  if ($("#printerSearch")) {
+    let all = [];
+    try { all = await api("/printers/bundled"); } catch { all = []; }
+    const draw = () => {
+      const q = $("#printerSearch").value.toLowerCase();
+      const hits = all.filter((p) => (p.vendor + " " + p.name).toLowerCase().includes(q)).slice(0, 30);
+      $("#printerList").innerHTML = hits.length ? hits.map((p) =>
+        `<div class="item" data-n="${esc(p.name)}">${esc(p.name)} <span class="muted">${esc(p.vendor)}</span></div>`).join("")
+        : `<p class="muted">${all.length ? "No match" : "OrcaSlicer's printer list isn't available"}</p>`;
+      $("#printerList").querySelectorAll(".item").forEach((it) => it.onclick = async () => {
+        try { await api("/printers/bundled", { json: { name: it.dataset.n } }); toast("Printer added"); renderProfiles(); }
+        catch (e) { toast(e.message, true); }
+      });
+    };
+    $("#printerSearch").oninput = draw;
+    draw();
+  }
+}
+
+function uploadReport(r) {
+  const parts = [];
+  if (r.added.length) parts.push(`<p class="okc">Added: ${r.added.map((a) => esc(a.name)).join(", ")}</p>`);
+  if (r.bases.length) parts.push(`<p class="muted small">Kept as base profiles: ${r.bases.length}</p>`);
+  if (r.exists.length) parts.push(`<p class="warn">Already in the library (tick Replace to update): ${r.exists.map((a) => esc(a.name)).join(", ")}</p>`);
+  r.skipped.forEach((s) => parts.push(`<p class="err small">${esc(s.name)}: ${esc(s.reason)}</p>`));
+  (r.tests || []).filter((t) => t.note).forEach((t) => parts.push(`<p class="muted small">${esc(t.name)}: ${esc(t.note)}</p>`));
+  if ((r.tests || []).some((t) => t.job)) parts.push(`<p class="muted small">Test slices are running; results show here in a moment.</p>`);
+  return parts.join("") || `<p class="muted">Nothing new in that file.</p>`;
+}
+
+// =====================================================================
+// Settings tab
+// =====================================================================
+async function renderSettings() {
+  const el = $("#tab-settings");
+  el.innerHTML = `<div class="muted">Loading…</div>`;
+  let s;
+  try { s = await api("/settings"); } catch (e) { el.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+  const f = s.features;
+  const status = (x) => !x.configured ? `<span class="muted">off</span>` : x.ok ? `<span class="okc">connected</span>` : `<span class="err">not reachable</span>`;
+  el.innerHTML = `
+    <div class="card">
+      <b>Spoolman</b> <span class="small">${status(f.spoolman)}</span>
+      <p class="muted small">Optional. Lets you pick a spool for each slice. Leave empty if you don't use Spoolman.</p>
+      <div class="row"><input id="sm" placeholder="http://192.168.1.10:7912" value="${esc(s.settings.spoolman_url)}" style="flex:1">
+        <button class="btn sm" data-test="spoolman">Test</button></div>
+    </div>
+    <div class="card">
+      <b>Printer (Moonraker)</b> <span class="small">${status(f.printer)}</span>
+      <p class="muted small">Optional. For Send to printer, and for showing which spools are loaded in an ACE (SpoolTag). Rinkhals uses port 7125.</p>
+      <div class="row"><input id="mr" placeholder="http://192.168.1.20:7125" value="${esc(s.settings.moonraker_url)}" style="flex:1">
+        <button class="btn sm" data-test="moonraker">Test</button></div>
+    </div>
+    <div class="card">
+      <b>Password</b> <span class="small muted">${s.settings.app_password ? "set" : "off"}</span>
+      <p class="muted small">Optional. Leave empty to keep the current setting. Type a single space to remove it.</p>
+      <input id="pw" type="password" placeholder="New password">
+    </div>
+    <button class="btn primary big" id="save">Save</button>
+    <p class="muted small" style="margin-top:16px">Pi Slicer ${esc(s.version)} · OrcaSlicer ${esc(s.orca || "not found")}</p>`;
+
+  el.querySelectorAll("[data-test]").forEach((b) => b.onclick = async () => {
+    const url = b.dataset.test === "spoolman" ? $("#sm").value : $("#mr").value;
+    b.textContent = "…";
+    try {
+      const r = await api("/settings/test", { json: { kind: b.dataset.test, url } });
+      b.textContent = r.ok ? "✓" : "✗";
+      toast(r.ok ? "It answered" : "No answer from that address", !r.ok);
+    } catch (e) { b.textContent = "Test"; toast(e.message, true); }
+  });
+  $("#save").onclick = async () => {
+    const body = { spoolman_url: $("#sm").value, moonraker_url: $("#mr").value };
+    const pw = $("#pw").value;
+    if (pw) body.app_password_new = pw.trim();
+    try { await api("/settings", { json: body }); toast("Saved"); await refreshFeatures(); renderSettings(); }
+    catch (e) { toast(e.message, true); }
+  };
+}
+
+boot();

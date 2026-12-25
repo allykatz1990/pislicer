@@ -1,0 +1,21 @@
+# Pi Slicer. Settings come from .env (install.sh writes it; see .env.example).
+services:
+  pislicer:
+    container_name: pislicer
+    build:
+      context: .
+      args:
+        ORCA_VERSION: ${ORCA_VERSION:-2.5.4}
+    image: pislicer:local
+    restart: unless-stopped
+    # Host networking: the app reaches Spoolman and the printer exactly as the Pi
+    # does (localhost works for a Spoolman on the same Pi), and listens on PORT.
+    network_mode: host
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data
+    # Keep a kiosk screen, Plex or Spoolman on the same Pi responsive while slicing.
+    cpus: ${SLICER_CPUS:-2}
+    mem_limit: ${SLICER_MEM:-3g}

@@ -1,0 +1,256 @@
+"""
+test_app.py: end-to-end tests of the web app with a stand-in slicer.
+
+Run:  python -m pytest -q tests
+The tests point the app at tests/fake_orca.py instead of OrcaSlicer, and at a
+fake bundled-profile folder, so they run anywhere in seconds.
+"""
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import time
+import zipfile
+import io
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+TMP = pathlib.Path(tempfile.mkdtemp(prefix="pislicer-test-"))
+
+# A fake "OrcaSlicer folder": AppRun is our stand-in, and resources/profiles
+# holds one bundled vendor printer + process + filament.
+ORCA = TMP / "orca"
+(ORCA / "resources/profiles/Acme/machine").mkdir(parents=True)
+(ORCA / "resources/profiles/Acme/process").mkdir(parents=True)
+(ORCA / "resources/profiles/Acme/filament").mkdir(parents=True)
+(ORCA / "AppRun").symlink_to(ROOT / "tests/fake_orca.py")
+(ORCA / "resources/profiles/Acme/machine/acme_base.json").write_text(json.dumps(
+    {"type": "machine", "name": "Acme Base", "instantiation": "false",
+     "printable_area": ["0x0", "250x0", "250x250", "0x250"], "nozzle_diameter": ["0.4"]}))
+(ORCA / "resources/profiles/Acme/machine/acme_one.json").write_text(json.dumps(
+    {"type": "machine", "name": "Acme One 0.4 nozzle", "inherits": "Acme Base",
+     "instantiation": "true", "printer_model": "Acme One"}))
+(ORCA / "resources/profiles/Acme/process/acme_proc.json").write_text(json.dumps(
+    {"type": "process", "name": "0.20mm Standard @Acme", "instantiation": "true",
+     "layer_height": "0.2", "wall_loops": "2", "compatible_printers": ["Acme One 0.4 nozzle"]}))
+(ORCA / "resources/profiles/Acme/filament/acme_pla.json").write_text(json.dumps(
+    {"type": "filament", "name": "Acme PLA", "instantiation": "true",
+     "filament_type": ["PLA"], "nozzle_temperature": ["210"]}))
+
+os.environ.update(DATA_DIR=str(TMP / "data"), ORCA_DIR=str(ORCA), ORCA_XVFB="0",
+                  SLICE_NICE="0", FAKE_ORCA_LOG=str(TMP / "args.json"),
+                  SPOOLMAN_URL="", MOONRAKER_URL="", APP_PASSWORD="")
+sys.path.insert(0, str(ROOT))
+
+from fastapi.testclient import TestClient  # noqa: E402
+from app.main import app                    # noqa: E402
+
+client = TestClient(app)
+client.__enter__()      # runs startup (folders + slice worker)
+
+
+def wait_job(job_id, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        j = client.get(f"/api/jobs/{job_id}").json()
+        if j["status"] not in ("queued", "slicing"):
+            return j
+        time.sleep(0.1)
+    raise AssertionError("job never finished")
+
+
+def last_args():
+    return json.loads((TMP / "args.json").read_text())
+
+
+def upload_cube(name="cube.stl"):
+    data = (ROOT / "app/static/testcube.stl").read_bytes()
+    r = client.post("/api/upload", files={"file": (name, data)})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+# --------------------------------------------------------------------------
+
+def test_health_and_features_without_addons():
+    assert client.get("/api/health").json()["ok"]
+    f = client.get("/api/features").json()
+    # Nothing configured: every add-on is simply off, no errors.
+    assert f["spoolman"] == {"configured": False, "ok": False}
+    assert f["printer"] == {"configured": False, "ok": False}
+    assert client.get("/api/spools").json() == []
+
+
+def test_bundled_printer_list_and_add():
+    printers = client.get("/api/printers/bundled").json()
+    names = [p["name"] for p in printers]
+    assert "Acme One 0.4 nozzle" in names and "Acme Base" not in names
+    r = client.post("/api/printers/bundled", json={"name": "Acme One 0.4 nozzle"})
+    assert r.status_code == 200, r.text
+    stored = json.loads((TMP / "data/profiles/machine/Acme One 0.4 nozzle.json").read_text())
+    # Flattened: the parent's bed size is now in the file, and "inherits" is gone.
+    assert stored["printable_area"][1] == "250x0" and "inherits" not in stored
+
+
+def test_upload_user_presets_flattens_and_tests():
+    # A user process that inherits from a bundled one (like an Orca export).
+    user = {"name": "ASA high quality", "inherits": "0.20mm Standard @Acme",
+            "from": "User", "layer_height": "0.12", "wall_loops": "5"}
+    fil = {"name": "iSANMATE ASA Black", "inherits": "Acme PLA", "from": "User",
+           "filament_type": ["ASA"], "nozzle_temperature": ["255"]}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("process/ASA high quality.json", json.dumps(user))
+        z.writestr("filament/iSANMATE ASA Black.json", json.dumps(fil))
+    r = client.post("/api/profiles/upload", files={"file": ("bundle.zip", buf.getvalue())})
+    assert r.status_code == 200, r.text
+    rep = r.json()
+    assert {a["name"] for a in rep["added"]} == {"ASA high quality", "iSANMATE ASA Black"}
+    proc = json.loads((TMP / "data/profiles/process/ASA high quality.json").read_text())
+    assert proc["layer_height"] == "0.12" and proc["wall_loops"] == "5"
+    assert proc["compatible_printers"] == []          # cleared so any printer works
+    # Test slices were queued and finish as "tested".
+    for t in rep["tests"]:
+        if t.get("job"):
+            assert wait_job(t["job"])["status"] == "done"
+    prof = client.get("/api/profiles").json()
+    tested = {p["name"]: p["tested"] for p in prof["process"]}
+    assert tested["ASA high quality"]["ok"] is True
+
+
+def test_missing_parent_is_explained():
+    bad = {"name": "Orphan", "inherits": "Some Slicer Next Base", "layer_height": "0.2"}
+    r = client.post("/api/profiles/upload", files={"file": ("o.json", json.dumps(bad).encode())})
+    rep = r.json()
+    assert rep["skipped"] and "Some Slicer Next Base" in rep["skipped"][0]["reason"]
+
+
+def test_slice_with_copies_and_options():
+    up = upload_cube("bottle opener.stl")
+    r = client.post("/api/slice", json={
+        "upload_id": up["upload_id"], "copies": 4,
+        "machine": "Acme One 0.4 nozzle", "process": "ASA high quality",
+        "filament": "iSANMATE ASA Black",
+        "options": {"infill_pct": 20, "supports": True, "brim": False, "scale_pct": 110,
+                    "free_form": {"seam_position": "rear", "machine_start_gcode": "M999"}}})
+    assert r.status_code == 200, r.text
+    job = wait_job(r.json()["job"])
+    assert job["status"] == "done", job
+    args = last_args()
+    assert args[args.index("--repetitions") + 1] == "4"
+    assert "--sparse-infill-density" in args and "20%" in args
+    assert args[args.index("--enable-support") + 1] == "1"
+    assert args[args.index("--brim-type") + 1] == "no_brim"
+    assert args[args.index("--scale") + 1] == "1.1"
+    assert "--seam-position" in args
+    assert "--machine-start-gcode" not in args          # G-code fields are blocked
+    assert job["stats"]["objects"] == 4
+    assert job["stats"]["grams"] == pytest.approx(14.8)
+    assert job["stats"]["seconds"] == 3723
+    assert job["gcode"].startswith("bottle-opener_x4_") and job["gcode"].endswith(".gcode")
+    # The download is a proper .gcode attachment, not text.
+    d = client.get(f"/api/jobs/{job['id']}/download")
+    assert d.status_code == 200
+    assert d.headers["content-type"] == "application/octet-stream"
+    assert ".gcode" in d.headers["content-disposition"]
+    # Options are remembered for that profile.
+    assert client.get("/api/profiles/options/ASA high quality").json()["infill_pct"] == 20
+
+
+def test_repetitions_fallback(monkeypatch):
+    monkeypatch.setenv("FAKE_ORCA_NO_REPS", "1")
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 3,
+                                        "machine": "Acme One 0.4 nozzle",
+                                        "process": "ASA high quality",
+                                        "filament": "iSANMATE ASA Black"})
+    job = wait_job(r.json()["job"])
+    assert job["status"] == "done" and job["method"] == "repeat-file"
+    assert sum(1 for a in last_args() if a.endswith(".stl")) == 3
+
+
+def test_txt_stl_from_chat_is_accepted_and_junk_refused():
+    data = (ROOT / "app/static/testcube.stl").read_bytes()
+    r = client.post("/api/upload", files={"file": ("lantern_frame.txt", data)})
+    assert r.status_code == 200
+    r = client.post("/api/upload", files={"file": ("notes.txt", b"just some notes")})
+    assert r.status_code == 400
+
+
+def test_strict_mode_holds_gcode():
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                        "machine": "Acme One 0.4 nozzle",
+                                        "process": "ASA high quality",
+                                        "filament": "iSANMATE ASA Black",
+                                        "options": {"strict": True}})
+    job = wait_job(r.json()["job"])
+    assert job["status"] == "held" and job["warnings"]
+    assert client.get(f"/api/jobs/{job['id']}/download").status_code == 404
+    assert client.post(f"/api/jobs/{job['id']}/release").json()["status"] == "done"
+
+
+def test_rename_default_delete():
+    client.post("/api/profiles/update", json={"kind": "process", "name": "ASA high quality",
+                                              "label": "ASA HQ", "note": "0.12 layers"})
+    prof = client.get("/api/profiles").json()
+    row = [p for p in prof["process"] if p["name"] == "ASA high quality"][0]
+    assert row["label"] == "ASA HQ" and row["note"] == "0.12 layers"
+    r = client.post("/api/profiles/delete", json={"kind": "filament", "name": "iSANMATE ASA Black"})
+    assert r.status_code == 200
+    assert list((TMP / "data/profiles/trash").glob("iSANMATE ASA Black*"))   # recoverable
+
+
+def test_password_when_set():
+    from app import config
+    config.save({"app_password": "hunter2"})
+    try:
+        assert client.get("/api/profiles").status_code == 401
+        r = client.post("/login", data={"password": "hunter2"}, follow_redirects=False)
+        assert r.status_code == 303
+        assert client.get("/api/profiles").status_code == 200   # cookie kept by client
+    finally:
+        config.save({"app_password": ""})
+
+
+def test_spool_picks_profile_and_sets_colour(monkeypatch):
+    """A Spoolman spool: its linked profile is used and its colour/cost go into the job."""
+    from app import addons
+    # Re-add a filament profile (an earlier test deleted it).
+    fil = {"name": "iSANMATE ASA Black", "inherits": "Acme PLA", "filament_type": ["ASA"]}
+    client.post("/api/profiles/upload", data={"replace": "true"},
+                files={"file": ("f.json", json.dumps(fil).encode())})
+    spool = {"id": 12, "name": "Black", "vendor": "iSANMATE", "material": "ASA",
+             "color": "112233", "left_g": 5, "location": "", "density": 1.07,
+             "orca_profile": None, "cost_per_g": 0.02, "ace_slot": 2}
+    monkeypatch.setattr(addons, "get_spool", lambda sid: spool if sid == 12 else None)
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 2,
+                                        "machine": "Acme One 0.4 nozzle",
+                                        "process": "ASA high quality", "spool_id": 12})
+    assert r.status_code == 200, r.text
+    job = wait_job(r.json()["job"])
+    assert job["status"] == "done", job
+    assert job["filament"] == "iSANMATE ASA Black"          # matched by material
+    per_job = json.loads((TMP / f"data/jobs/{job['id']}/filament_for_spool.json").read_text())
+    assert per_job["filament_colour"] == ["#112233"]
+    assert job["cost"] == pytest.approx(7.4 * 0.02, abs=0.01)
+    assert job["spool_enough"] is False                     # 5 g left, needs 7.4 g
+
+
+def test_child_first_then_base_resolves():
+    """Upload a Slicer Next-style preset before its parent; it finishes when the parent arrives."""
+    child = {"name": "PLA fast", "inherits": "SN Base Process", "layer_height": "0.28"}
+    r = client.post("/api/profiles/upload", files={"file": ("c.json", json.dumps(child).encode())})
+    assert r.json()["skipped"]
+    base = {"name": "SN Base Process", "type": "process", "instantiation": "true",
+            "layer_height": "0.2", "wall_loops": "3"}
+    r = client.post("/api/profiles/upload", data={"as_base": "true"},
+                    files={"file": ("b.json", json.dumps(base).encode())})
+    rep = r.json()
+    assert "SN Base Process" in rep["bases"]
+    assert {"kind": "process", "name": "PLA fast"} in rep["added"]
+    names = [p["name"] for p in client.get("/api/profiles").json()["process"]]
+    assert "PLA fast" in names and "SN Base Process" not in names

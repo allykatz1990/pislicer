@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#111111">
+  <title>Pi Slicer</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/static/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- Top bar: title plus add-on status dots (Spoolman, printer). -->
+  <header class="top">
+    <h1>Pi Slicer</h1>
+    <div class="dots" id="dots"></div>
+  </header>
+
+  <!-- Each tab is one <section>; app.js shows one at a time. -->
+  <main>
+    <section id="tab-slice" class="tab"></section>
+    <section id="tab-jobs" class="tab" hidden></section>
+    <section id="tab-profiles" class="tab" hidden></section>
+    <section id="tab-settings" class="tab" hidden></section>
+  </main>
+
+  <!-- Bottom navigation, thumb-reachable on a phone. -->
+  <nav class="bottom">
+    <button data-tab="slice" class="on">Slice</button>
+    <button data-tab="jobs">Jobs</button>
+    <button data-tab="profiles">Profiles</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{
+  "name": "Pi Slicer",
+  "short_name": "Slicer",
+  "description": "Slice 3D models on your Raspberry Pi from your phone",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#111111",
+  "theme_color": "#111111",
+  "icons": [
+    { "src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ],
+  "share_target": {
+    "action": "/share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [{
+        "name": "model",
+        "accept": ["model/stl", "application/sla", "application/vnd.ms-pki.stl",
+                   "model/3mf", "application/octet-stream", "text/plain",
+                   ".stl", ".3mf", ".obj", ".step", ".stp", ".txt"]
+      }]
+    }
+  }
+}

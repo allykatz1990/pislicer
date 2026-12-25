@@ -1,0 +1,151 @@
+# Pi Slicer
+
+Slice 3D models from your phone on a Raspberry Pi, with your own OrcaSlicer or
+Anycubic Slicer Next profiles. Upload an STL, pick how many copies and which
+profile, tap **Slice**, and download the G-code (or send it to the printer).
+No PC needed.
+
+> **Status: v0.1, first test build.** The web app is tested against a stand-in
+> slicer; the first runs on a real Pi with OrcaSlicer are happening now. See
+> [Known gaps](#known-gaps).
+
+## Features
+
+- **Phone-first page** with big buttons; installable as an app.
+- **Copies on one plate**: ask for 4 and OrcaSlicer arranges them. If fewer fit,
+  the result says "4 asked, 3 fit".
+- **Profile library**: upload print, filament and printer presets exported from
+  OrcaSlicer or Anycubic Slicer Next ("ASA high quality", "PLA fast", "ASA with
+  supports"...). Each one gets a test slice on upload. Rename, add notes, set
+  defaults, delete (to a recoverable trash folder).
+- **Per-job options**: auto-orient, rotate, scale, layer height, infill, walls,
+  supports, brim, plus an Advanced drawer (mesh repair, keep on bed, strict mode,
+  mixed temperatures, any other Orca setting). Options are remembered per profile.
+- **Results**: print time, grams, cost, copies that fit, slicer warnings.
+- **Download straight to the phone** as a proper `.gcode` file (and a *Save to…*
+  button that hands the file to Android's share sheet).
+- **Optional add-ons** (all off until you set them, never an error without them):
+  - **Spoolman**: pick a spool; its colour, density and price go into the slice,
+    and you see the cost and whether the spool has enough left.
+  - **SpoolTag / ACE**: spools loaded in an Anycubic ACE are listed first with
+    their slot.
+  - **Printer (Moonraker)**: Send to printer, or Send and print.
+  - **Password** for the page.
+- Works over **Tailscale** too.
+
+## Requirements
+
+- Raspberry Pi 4 or 5 (or any 64-bit Linux computer), 64-bit OS.
+  4 GB RAM or more recommended; 2 GB works for small models.
+- About 3 GB of free disk.
+- Internet during install (it downloads OrcaSlicer from its official releases).
+- Docker (the setup script installs it if missing).
+
+## Install
+
+```sh
+git clone https://github.com/allykatz1990/pislicer.git
+cd pislicer
+less install.sh          # have a look at what it does first
+sudo ./install.sh
+```
+
+The script checks the machine, installs Docker if needed, asks a few optional
+questions (port, Spoolman address, printer address, password), builds the image
+(the first build downloads OrcaSlicer and takes roughly 10 minutes on a Pi),
+starts it, checks that OrcaSlicer runs, and prints the address to open.
+
+It is safe to run again:
+
+| Command | What it does |
+|---|---|
+| `sudo ./install.sh` | Update: keeps your settings, profiles and jobs, rebuilds, restarts |
+| `sudo ./install.sh --reconfigure` | Ask the setup questions again |
+| `sudo ./install.sh --yes` | No questions (keeps current answers or defaults) |
+| `sudo ./install.sh --uninstall` | Remove it; asks before deleting your profiles and jobs. Docker and other containers are left alone |
+
+To update to a newer version: `git pull && sudo ./install.sh`.
+
+## First steps
+
+1. Open the address the script printed (e.g. `http://192.168.1.40:8090`).
+2. **Profiles** tab: upload your presets (see [docs/profiles.md](docs/profiles.md)),
+   or pick your printer from OrcaSlicer's built-in list.
+3. **Slice** tab: choose a file, set copies, pick a profile, tap **Slice**.
+4. On Android, Chrome's menu → **Add to Home screen** installs it as an app.
+
+## Running on a Pi that does other things
+
+The container is limited to some CPU cores and memory (`SLICER_CPUS`,
+`SLICER_MEM` in `.env`, chosen by the script from your RAM), and the slicer runs
+at low priority, so a kiosk screen, Plex or Spoolman on the same Pi stay
+responsive. Only one slice runs at a time; others wait in a queue.
+
+## Tailscale and HTTPS
+
+If Tailscale is installed on the Pi, the page works over your tailnet at
+`http://<pi-name>.<tailnet>.ts.net:8090`. For HTTPS (Chrome needs it for the
+installed app's Share-menu entry), run once:
+
+```sh
+sudo tailscale serve --bg --https=8443 http://localhost:8090
+```
+
+Port 8443 leaves 443 free for anything else you already serve (like SpoolTag).
+Use `serve`, not `funnel`: funnel would put the page on the public internet.
+
+## Spoolman and SpoolTag
+
+Set the Spoolman address in **Settings** (or during install). To link a spool to
+one of your tuned filament profiles, add a custom text field to Spoolman
+filaments called `orca_profile` and set it to the profile's name. Without it, the
+app uses your filament profile for that material (ASA, PLA...).
+
+The slicer never writes filament use to Spoolman. If you use SpoolTag with
+Rinkhals, the printer already does that while printing.
+
+## Settings file
+
+`.env` (written by `install.sh`; see `.env.example`):
+
+| Setting | Meaning |
+|---|---|
+| `PORT` | Web page port (default 8090) |
+| `SPOOLMAN_URL` | Spoolman, e.g. `http://localhost:7912` (optional) |
+| `MOONRAKER_URL` | Printer's Moonraker, e.g. `http://192.168.1.20:7125` (optional) |
+| `APP_PASSWORD` | Page password (optional) |
+| `SLICER_CPUS`, `SLICER_MEM` | Limits for the slicer container |
+| `ORCA_VERSION` | OrcaSlicer release to build with (`latest` works too) |
+| `JOB_KEEP_DAYS` | How long finished jobs are kept |
+
+The Spoolman, printer and password settings can also be changed on the
+Settings page.
+
+## Known gaps
+
+- Not yet run against real OrcaSlicer on a Pi: the exact names of a few setting
+  overrides (infill, brim) and the G-code file name Orca writes are being
+  checked on the first runs.
+- Headless OrcaSlicer can't render plate thumbnails, so the printer's screen may
+  show no picture for these files.
+- No in-page G-code preview yet.
+- Android app wrapper (native Share target and Save-to-USB picker) is planned.
+
+## Development
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt httpx pytest
+.venv/bin/python -m pytest -q tests     # uses tests/fake_orca.py, no Orca needed
+```
+
+## License
+
+Pi Slicer's own code is MIT licensed (see [LICENSE](LICENSE)).
+
+The Docker image downloads the official, unmodified **OrcaSlicer** AppImage
+from <https://github.com/OrcaSlicer/OrcaSlicer/releases> at build time.
+OrcaSlicer is licensed under the **GNU AGPL-3.0**; its source code is available
+at that repository, and the exact release used is recorded in
+`/opt/orca/PISLICER_ORCA_VERSION` inside the image. Pi Slicer runs OrcaSlicer
+as a separate program and is not affiliated with the OrcaSlicer project or
+Anycubic.

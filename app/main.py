@@ -1,0 +1,389 @@
+"""
+main.py: the web app (FastAPI). Serves the phone page and its small JSON API.
+
+Pages and files:
+  GET  /                      the app (static/index.html)
+  GET  /manifest.webmanifest  install-as-app + Android Share target
+  POST /share                 Android's Share sheet sends a file here
+
+API (all under /api):
+  GET  health, features, settings     status and add-on checks
+  POST settings                        save add-on addresses from the Settings page
+  POST upload                          store a model, returns an upload id
+  POST slice                           queue a slice job
+  GET  jobs, jobs/{id}                 job list and one job's status
+  GET  jobs/{id}/download              the G-code, as a proper .gcode download
+  POST jobs/{id}/send                  send to the printer (optional add-on)
+  POST jobs/{id}/release               strict mode: keep G-code despite warnings
+  GET  profiles                        the profile library
+  POST profiles/upload                 add presets (JSON or bundle zip)
+  POST profiles/update, profiles/delete, profiles/forget-options
+  GET  printers/bundled                OrcaSlicer's built-in printer list
+  POST printers/bundled                add one of those to the library
+  GET  spools                          Spoolman spools (empty when Spoolman is off)
+"""
+import contextlib
+import hashlib
+import hmac
+import json
+import pathlib
+import re
+import shutil
+import uuid
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import addons, config, jobs, profiles, slicer
+
+STATIC = pathlib.Path(__file__).parent / "static"
+VERSION = "0.1.0"
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    """On startup: make the data folders and start the slice worker."""
+    config.ensure_dirs()
+    jobs.start()
+    yield
+
+
+app = FastAPI(title="Pi Slicer", version=VERSION, docs_url=None, redoc_url=None,
+              lifespan=_lifespan)
+
+
+# ---------------------------------------------------------------------------
+# Optional password. Off unless APP_PASSWORD (or the Settings page) sets one.
+# ---------------------------------------------------------------------------
+
+def _token(password: str) -> str:
+    return hmac.new(password.encode(), b"pislicer-login", hashlib.sha256).hexdigest()
+
+
+@app.middleware("http")
+async def _auth(request: Request, call_next):
+    password = config.get("app_password")
+    open_paths = ("/login", "/static/", "/manifest.webmanifest", "/sw.js", "/api/health")
+    if not password or request.url.path.startswith(open_paths):
+        return await call_next(request)
+    if hmac.compare_digest(request.cookies.get("ps_auth", ""), _token(password)):
+        return await call_next(request)
+    if request.url.path.startswith("/api/"):
+        return JSONResponse({"detail": "Log in first"}, status_code=401)
+    return RedirectResponse("/login")
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page():
+    return (STATIC / "login.html").read_text()
+
+
+@app.post("/login")
+def login(password: str = Form(...)):
+    current = config.get("app_password")
+    if not current or not hmac.compare_digest(password, current):
+        return RedirectResponse("/login?wrong=1", status_code=303)
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie("ps_auth", _token(current), httponly=True, samesite="lax",
+                    max_age=60 * 60 * 24 * 365)
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return (STATIC / "index.html").read_text()
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return FileResponse(STATIC / "manifest.webmanifest", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def service_worker():
+    # Served from the root so it may control the whole app (needed to install it).
+    return FileResponse(STATIC / "sw.js", media_type="application/javascript")
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+# ---------------------------------------------------------------------------
+# Status and settings
+# ---------------------------------------------------------------------------
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "version": VERSION}
+
+
+@app.get("/api/features")
+def features():
+    return addons.features()
+
+
+@app.get("/api/settings")
+def get_settings():
+    return {"settings": config.all_editable(), "features": addons.features(),
+            "orca": slicer.orca_version(), "version": VERSION}
+
+
+@app.post("/api/settings")
+async def set_settings(request: Request):
+    body = await request.json()
+    changes = {k: body[k] for k in ("spoolman_url", "moonraker_url") if k in body}
+    if body.get("app_password_new") is not None:
+        changes["app_password"] = body["app_password_new"]
+    for k in ("spoolman_url", "moonraker_url"):
+        v = (changes.get(k) or "").strip()
+        if v and not re.match(r"^https?://", v):
+            raise HTTPException(400, f"{k.replace('_', ' ')} must start with http:// or https://")
+    config.save(changes)
+    addons.clear_cache()
+    return get_settings()
+
+
+@app.post("/api/settings/test")
+async def test_address(request: Request):
+    """Test buttons on the Settings page: does this address answer right now?"""
+    body = await request.json()
+    url = (body.get("url") or "").strip().rstrip("/")
+    addons.clear_cache()
+    if body.get("kind") == "spoolman":
+        return {"ok": addons.spoolman_ok(url)}
+    return {"ok": addons.moonraker_ok(url)}
+
+
+# ---------------------------------------------------------------------------
+# Models and slicing
+# ---------------------------------------------------------------------------
+
+def _save_upload(file: UploadFile) -> dict:
+    """Stream an uploaded model to disk with a size cap. Returns its upload id."""
+    upload_id = uuid.uuid4().hex[:12]
+    udir = config.UPLOADS_DIR / upload_id
+    udir.mkdir(parents=True)
+    name = pathlib.Path(file.filename or "model.stl").name
+    ext = pathlib.Path(name).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext or ""):
+        ext = ".stl"
+    dest = udir / ("upload" + ext)
+    limit = config.MAX_UPLOAD_MB * 1024 * 1024
+    size = 0
+    with dest.open("wb") as fh:
+        while chunk := file.file.read(1 << 20):
+            size += len(chunk)
+            if size > limit:
+                fh.close()
+                shutil.rmtree(udir, ignore_errors=True)
+                raise HTTPException(413, f"That file is bigger than {config.MAX_UPLOAD_MB} MB")
+            fh.write(chunk)
+    try:
+        slicer.normalize_model(dest)       # also renames chat-app .txt STLs to .stl
+    except ValueError as e:
+        shutil.rmtree(udir, ignore_errors=True)
+        raise HTTPException(400, str(e))
+    (udir / "name.txt").write_text(name)
+    return {"upload_id": upload_id, "name": name, "size": size}
+
+
+def _upload_file(upload_id: str) -> tuple[pathlib.Path, str]:
+    if not re.fullmatch(r"[a-f0-9]{12}", upload_id or ""):
+        raise HTTPException(400, "Bad upload id")
+    udir = config.UPLOADS_DIR / upload_id
+    files = [f for f in udir.glob("upload.*")] if udir.is_dir() else []
+    if not files:
+        raise HTTPException(404, "That upload is gone. Pick the file again.")
+    name = (udir / "name.txt").read_text() if (udir / "name.txt").exists() else files[0].name
+    return files[0], name
+
+
+@app.post("/api/upload")
+def upload(file: UploadFile = File(...)):
+    return _save_upload(file)
+
+
+@app.get("/api/upload/{upload_id}")
+def upload_info(upload_id: str):
+    path, name = _upload_file(upload_id)
+    return {"upload_id": upload_id, "name": name, "size": path.stat().st_size}
+
+
+@app.post("/share")
+def share_target(model: UploadFile = File(...)):
+    """Android Share sheet (installed web app): save the file, open the page with it."""
+    info = _save_upload(model)
+    return RedirectResponse(f"/?upload={info['upload_id']}", status_code=303)
+
+
+@app.post("/api/slice")
+async def slice_job(request: Request):
+    body = await request.json()
+    path, name = _upload_file(body.get("upload_id"))
+    try:
+        job_id = jobs.create(
+            upload_path=path, original_name=name, copies=int(body.get("copies") or 1),
+            machine=body.get("machine") or "", process=body.get("process") or "",
+            filament=body.get("filament") or None, spool_id=body.get("spool_id") or None,
+            opts=body.get("options") or {})
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"job": job_id}
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    return jobs.recent()
+
+
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str):
+    try:
+        job = jobs.read(job_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    job.pop("paths", None)          # server paths are of no use to the page
+    return job
+
+
+@app.get("/api/jobs/{job_id}/download")
+def download(job_id: str):
+    try:
+        path = jobs.gcode_path(job_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    # application/octet-stream stops Android saving it as ".gcode.txt";
+    # filename= makes FastAPI send Content-Disposition: attachment.
+    return FileResponse(path, media_type="application/octet-stream", filename=path.name)
+
+
+@app.post("/api/jobs/{job_id}/send")
+async def send(job_id: str, request: Request):
+    body = await request.json() if request.headers.get("content-length") not in (None, "0") else {}
+    try:
+        path = jobs.gcode_path(job_id)
+        result = addons.send_to_printer(path, start=bool(body.get("start")))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception:
+        raise HTTPException(502, "The printer didn't answer. Is it on and on the network?")
+    return {"ok": True, "result": result}
+
+
+@app.post("/api/jobs/{job_id}/release")
+def release(job_id: str):
+    try:
+        return jobs.release_held(job_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+# ---------------------------------------------------------------------------
+# Profiles
+# ---------------------------------------------------------------------------
+
+@app.get("/api/profiles")
+def get_profiles():
+    return profiles.list_profiles()
+
+
+@app.post("/api/profiles/upload")
+def upload_profiles(file: UploadFile = File(...), replace: bool = Form(False),
+                    as_base: bool = Form(False)):
+    raw = file.file.read(60 * 1024 * 1024 + 1)
+    try:
+        report = profiles.add_upload(file.filename or "preset.json", raw, replace=replace,
+                                     as_base=as_base)
+    except (ValueError, OSError) as e:
+        raise HTTPException(400, str(e))
+    report["tests"] = _queue_tests(report["added"])
+    return report
+
+
+def _queue_tests(added: list) -> list:
+    """
+    Slice the built-in test cube with each new process or filament profile, so a
+    profile that can't slice is caught now rather than on a real job.
+    Needs a printer profile; without one the test is skipped (and says so).
+    """
+    lib = profiles.load_library()
+    d = lib["defaults"]
+    cube = STATIC / "testcube.stl"
+    out = []
+    for item in added:
+        kind, name = item["kind"], item["name"]
+        machine = name if kind == "machine" else d.get("machine")
+        process = name if kind == "process" else d.get("process")
+        filament = name if kind == "filament" else d.get("filament")
+        if not (machine and process and filament):
+            out.append({**item, "job": None,
+                        "note": "Test skipped until you have a printer, process and filament profile"})
+            continue
+        try:
+            job = jobs.create(cube, "test cube.stl", 1, machine, process, filament, None, {},
+                              test_for=item)
+            out.append({**item, "job": job})
+        except ValueError as e:
+            out.append({**item, "job": None, "note": str(e)})
+    return out
+
+
+@app.post("/api/profiles/update")
+async def update_profile(request: Request):
+    b = await request.json()
+    try:
+        profiles.update(b["kind"], b["name"], label=b.get("label"), note=b.get("note"),
+                        make_default=bool(b.get("make_default")),
+                        default_for_material=b.get("default_for_material"))
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+    return profiles.list_profiles()
+
+
+@app.post("/api/profiles/delete")
+async def delete_profile(request: Request):
+    b = await request.json()
+    try:
+        profiles.delete(b["kind"], b["name"])
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+    return profiles.list_profiles()
+
+
+@app.get("/api/profiles/options/{process_name}")
+def get_remembered(process_name: str):
+    return profiles.remembered_options(process_name)
+
+
+@app.post("/api/profiles/forget-options")
+async def forget(request: Request):
+    b = await request.json()
+    profiles.forget_options(b.get("name", ""))
+    return {"ok": True}
+
+
+@app.get("/api/printers/bundled")
+def bundled_printers():
+    return profiles.bundled_printers()
+
+
+@app.post("/api/printers/bundled")
+async def add_bundled(request: Request):
+    b = await request.json()
+    try:
+        return profiles.add_bundled_printer(b.get("name", ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+# ---------------------------------------------------------------------------
+# Spools (Spoolman add-on)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/spools")
+def spools():
+    return addons.list_spools()
