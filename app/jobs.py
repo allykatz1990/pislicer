@@ -175,7 +175,7 @@ def _process(job_id: str) -> None:
     except RuntimeError as e:
         _update(job_id, status="failed", error=str(e), finished=time.time(),
                 rejected=getattr(e, "rejected", []))
-        _report_test(job, False, str(e))
+        _report_test(job, False, str(e), job_id, getattr(e, "rejected", []))
         return
 
     final = jdir / job["output_name"]
@@ -199,11 +199,11 @@ def _process(job_id: str) -> None:
     _report_test(job, True, f"Test cube sliced: {stats.get('time') or 'time unknown'}")
 
 
-def _report_test(job: dict, ok: bool, message: str) -> None:
+def _report_test(job: dict, ok: bool, message: str, job_id: str = "", rejected=None) -> None:
     """If this was a profile's test slice, record the result on that profile."""
     t = job.get("test_for")
     if t:
-        profiles.mark_tested(t["kind"], t["name"], ok, message)
+        profiles.mark_tested(t["kind"], t["name"], ok, message, job_id, rejected or [])
 
 
 def _worker() -> None:
@@ -264,7 +264,8 @@ def fix_and_retry(job_id: str) -> dict:
     model = _job_dir(job_id) / job["model_file"]
     new_id = create(model, job["model_name"], job["copies"], job["machine"], job["process"],
                     None if job.get("spool") else job["filament"],
-                    (job.get("spool") or {}).get("id"), job.get("options") or {})
+                    (job.get("spool") or {}).get("id"), job.get("options") or {},
+                    test_for=job.get("test_for"))      # a profile test re-tests the profile
     return {"job": new_id, "fixed": fixed}
 
 

@@ -531,12 +531,16 @@ def delete(kind: str, name: str) -> None:
         save_library(lib)
 
 
-def mark_tested(kind: str, name: str, ok: bool, message: str = "") -> None:
+def mark_tested(kind: str, name: str, ok: bool, message: str = "", job_id: str = "",
+                rejected=None) -> None:
+    """Record a profile's test-slice result. A failed test keeps its job id and the
+    refused settings, so the page can offer the same one-tap fix as a failed slice."""
     with _lock:
         lib = load_library()
         meta = lib.get(kind, {}).get(name)
         if meta is not None:
-            meta["tested"] = {"ok": ok, "message": message[:300],
+            meta["tested"] = {"ok": ok, "message": message[:300], "job": job_id,
+                              "rejected": [r["key"] for r in (rejected or [])],
                               "at": datetime.datetime.now().isoformat(timespec="minutes")}
             save_library(lib)
 

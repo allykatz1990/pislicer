@@ -401,6 +401,8 @@ async function renderProfiles() {
         </div>
         ${p.note ? `<div class="muted small">${esc(p.note)}</div>` : ""}
         ${p.tested && !p.tested.ok ? `<div class="err small">${esc(p.tested.message)}</div>` : ""}
+        ${p.tested && !p.tested.ok && (p.tested.rejected || []).length && p.tested.job ? `
+          <button class="btn sm" data-fixjob="${esc(p.tested.job)}">Use OrcaSlicer's default for ${esc(p.tested.rejected.join(", "))}</button>` : ""}
         ${(p.reset_to_default || []).length ? `<div class="muted small">Using OrcaSlicer's default for: ${esc(p.reset_to_default.join(", "))}</div>` : ""}
         <div class="row" style="margin-top:8px">
           <button class="btn sm" data-a="rename" data-k="${kind}" data-n="${esc(p.name)}">Rename</button>
@@ -475,6 +477,15 @@ async function renderProfiles() {
       renderProfiles();
     } catch (err) { toast(err.message, true); }
   };
+
+  // Fix a profile whose test slice hit settings OrcaSlicer refuses.
+  el.querySelectorAll("[data-fixjob]").forEach((b) => b.onclick = async () => {
+    try {
+      const r = await api(`/jobs/${b.dataset.fixjob}/fix`, { json: {} });
+      toast(`Reset ${r.fixed.map((f) => f.key).join(", ")}. Testing again…`);
+      setTimeout(renderProfiles, 4000);
+    } catch (e) { toast(e.message, true); }
+  });
 
   el.querySelectorAll("[data-a]").forEach((b) => b.onclick = async () => {
     const kind = b.dataset.k, name = b.dataset.n, a = b.dataset.a;

@@ -390,3 +390,13 @@ def test_refused_setting_is_named_and_fixed(monkeypatch):
     assert again["status"] == "done", again
     prof = [p for p in client.get("/api/profiles").json()["process"] if p["name"] == "SN odd process"][0]
     assert prof["reset_to_default"] == ["sn_only_speed"]
+
+
+def test_parses_real_orca_range_error():
+    """The exact text OrcaSlicer printed for a converted Slicer Next profile (Dec 25)."""
+    from app import slicer
+    log = ("Param values in 3mf/config error: \n"
+           "retraction_distances_when_cut: 0 not in range [10, 18]\n"
+           "run found error, return -18, exit...\n")
+    assert slicer.rejected_settings(log) == [
+        {"key": "retraction_distances_when_cut", "reason": "0 not in range [10, 18]"}]
