@@ -15,7 +15,8 @@ No PC needed.
 - **Copies on one plate**: ask for 4 and OrcaSlicer arranges them. If fewer fit,
   the result says "4 asked, 3 fit".
 - **Profile library**: upload print, filament and printer presets exported from
-  OrcaSlicer or Anycubic Slicer Next ("ASA high quality", "PLA fast", "ASA with
+  OrcaSlicer or Anycubic Slicer Next (`.json`, `.zip`, `.orca_printer`,
+  `.orca_filament`, `.anycubic_printer`, `.anycubic_filament`) ("ASA high quality", "PLA fast", "ASA with
   supports"...). Each one gets a test slice on upload. Rename, add notes, set
   defaults, delete (to a recoverable trash folder).
 - **Per-job options**: auto-orient, rotate, scale, layer height, infill, walls,

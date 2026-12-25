@@ -25,9 +25,11 @@ your presets inherit from Slicer Next's own built-in presets, which mainline
 OrcaSlicer may name differently. Upload those built-in presets as well, so the
 parents can be found.
 
-1. Export your presets as above (Slicer Next has the same Export menu), or copy
-   them from its user folder under `%APPDATA%` (look for a folder named after
-   the app with a `user` folder inside).
+1. Export your presets as above (Slicer Next has the same Export menu). Slicer
+   Next saves them as `.anycubic_printer` and `.anycubic_filament` files: upload
+   those as they are, no renaming or converting needed (they're zip bundles,
+   and Pi Slicer reads them by their contents). You can also copy the `.json`
+   files from its user folder under `%APPDATA%`.
 2. Zip Slicer Next's built-in Anycubic presets: in its install folder (usually
    under `C:\Program Files\`), find `resources\profiles\Anycubic` and zip that
    whole folder.

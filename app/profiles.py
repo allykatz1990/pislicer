@@ -91,9 +91,14 @@ def classify(data: dict, hint: str = "") -> str | None:
         return t
     if t == "printer":
         return "machine"
-    for k in KINDS:
-        if f"/{k}/" in f"/{hint.lower()}/":
-            return k
+    # Folder names inside preset bundles. Orca and Anycubic Slicer Next bundles
+    # (.orca_printer, .anycubic_printer, ...) use "printer" for machine presets.
+    folders = {"machine": "machine", "printer": "machine", "process": "process",
+               "print": "process", "filament": "filament"}
+    parts = hint.lower().replace("\\", "/").split("/")[:-1]
+    for part in reversed(parts):
+        if part in folders:
+            return folders[part]
     if any(k in data for k in ("printable_area", "machine_start_gcode", "printer_model",
                                 "nozzle_diameter", "printer_settings_id")):
         return "machine"
@@ -170,15 +175,21 @@ def flatten(preset: dict, index: dict, _seen=None) -> dict:
 def _iter_upload(filename: str, raw: bytes):
     """
     Yield (inner_path, preset_dict) for every preset in an upload.
-    Accepts a single .json, or a zip (Orca/Slicer Next preset bundles such as
-    .orca_printer / .orca_filament / .zip). Zip entries are only read, never
-    extracted to disk, so a crafted zip can't write outside our folders.
+    Accepts a single .json, or any zip, whatever its extension: plain .zip,
+    OrcaSlicer bundles (.orca_printer, .orca_filament), Anycubic Slicer Next
+    bundles (.anycubic_printer, .anycubic_filament), Bambu Studio (.bbscfg,
+    .bbsflmt). The file is recognised by its contents, not its name.
+    Zip entries are only read, never extracted to disk, so a crafted zip can't
+    write outside our folders.
     """
     if raw[:2] == b"PK":   # zip signature
         total = 0
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
             for info in zf.infolist():
                 if info.is_dir() or not info.filename.lower().endswith(".json"):
+                    continue
+                # A bundle's own index file describes the bundle, it isn't a preset.
+                if info.filename.rsplit("/", 1)[-1].lower() == "bundle_structure.json":
                     continue
                 total += info.file_size
                 if info.file_size > _MAX_JSON or total > _MAX_ZIP_TOTAL:

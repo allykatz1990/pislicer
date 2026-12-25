@@ -254,3 +254,52 @@ def test_child_first_then_base_resolves():
     assert {"kind": "process", "name": "PLA fast"} in rep["added"]
     names = [p["name"] for p in client.get("/api/profiles").json()["process"]]
     assert "PLA fast" in names and "SN Base Process" not in names
+
+
+def test_anycubic_bundles_with_base_profiles():
+    """Anycubic Slicer Next exports (.anycubic_printer / .anycubic_filament) are zips
+    with printer/ process/ filament/ folders and a bundle_structure.json."""
+    def bundle(files):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("bundle_structure.json", json.dumps({"bundle_type": "printer config bundle"}))
+            for path, data in files.items():
+                z.writestr(path, json.dumps(data))
+        return buf.getvalue()
+
+    printer_bundle = bundle({
+        "printer/My Kobra S1.json": {"name": "My Kobra S1", "from": "User",
+                                      "inherits": "Anycubic Kobra S1 0.4 nozzle (SN)",
+                                      "machine_start_gcode": "G28 ; mine"},
+        "process/My ASA 0.20.json": {"name": "My ASA 0.20", "from": "User",
+                                      "inherits": "0.20mm Standard @Anycubic S1 (SN)", "wall_loops": "5"},
+    })
+    r = client.post("/api/profiles/upload", files={"file": ("Kobra.anycubic_printer", printer_bundle)})
+    rep = r.json()
+    assert r.status_code == 200, rep
+    # Parents aren't on the Pi yet: reported, and kept waiting.
+    assert {s["name"] for s in rep["skipped"]} == {"My Kobra S1", "My ASA 0.20"}
+    assert not any("bundle" in s["name"] for s in rep["skipped"])
+
+    # Now Slicer Next's own built-in Anycubic folder, uploaded as base profiles.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("Anycubic/machine/s1.json", json.dumps(
+            {"type": "machine", "name": "Anycubic Kobra S1 0.4 nozzle (SN)", "instantiation": "true",
+             "printable_area": ["0x0", "250x0", "250x250", "0x250"], "nozzle_diameter": ["0.4"]}))
+        z.writestr("Anycubic/process/p.json", json.dumps(
+            {"type": "process", "name": "0.20mm Standard @Anycubic S1 (SN)", "instantiation": "true",
+             "layer_height": "0.2", "wall_loops": "2"}))
+    r = client.post("/api/profiles/upload", data={"as_base": "true"},
+                    files={"file": ("Anycubic.zip", buf.getvalue())})
+    added = {a["name"] for a in r.json()["added"]}
+    assert {"My Kobra S1", "My ASA 0.20"} <= added
+    m = json.loads((TMP / "data/profiles/machine/My Kobra S1.json").read_text())
+    assert m["machine_start_gcode"] == "G28 ; mine" and m["printable_area"][1] == "250x0"
+    p = json.loads((TMP / "data/profiles/process/My ASA 0.20.json").read_text())
+    assert p["wall_loops"] == "5" and p["layer_height"] == "0.2"
+
+    fil = bundle({"filament/iSANMATE ASA.json": {"name": "iSANMATE ASA", "inherits": "Acme PLA",
+                                                  "filament_type": ["ASA"]}})
+    r = client.post("/api/profiles/upload", files={"file": ("ASA.anycubic_filament", fil)})
+    assert {"kind": "filament", "name": "iSANMATE ASA"} in r.json()["added"]

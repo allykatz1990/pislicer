@@ -400,8 +400,8 @@ async function renderProfiles() {
       <b>Add profiles</b>
       <p class="muted small">Export presets from OrcaSlicer or Anycubic Slicer Next (a preset .json, or a bundle .zip),
         then upload them here. Each new profile gets a quick test slice.</p>
-      <label class="pick"><input type="file" id="presetFile" accept=".json,.zip,.orca_printer,.orca_filament,.bbscfg,.bbsflmt">
-        <b>Upload presets</b><span>JSON or bundle zip</span></label>
+      <label class="pick"><input type="file" id="presetFile">
+        <b>Upload presets</b><span>.json, .zip, .orca_printer, .anycubic_printer, .anycubic_filament …</span></label>
       <label><input type="checkbox" id="replace"> Replace profiles with the same name</label>
       <label><input type="checkbox" id="asBase"> These are a slicer's built-in profiles (keep them as parents only)</label>
       <p class="muted small">Anycubic Slicer Next users: upload its built-in Anycubic profile folder (zipped) with that box ticked,
