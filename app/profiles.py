@@ -28,7 +28,7 @@ import shutil
 import threading
 import zipfile
 
-from . import config
+from . import compat, config
 
 KINDS = ("machine", "process", "filament")
 LIB_FILE = config.PROFILES_DIR / "library.json"
@@ -212,7 +212,8 @@ def _iter_upload(filename: str, raw: bytes):
     yield filename, data
 
 
-def add_upload(filename: str, raw: bytes, replace: bool = False, as_base: bool = False) -> dict:
+def add_upload(filename: str, raw: bytes, replace: bool = False, as_base: bool = False,
+               printers: list | None = None) -> dict:
     """
     Store every preset in an upload. Returns a report the page shows:
       added:   [{kind, name}]   usable presets now in the library
@@ -220,14 +221,21 @@ def add_upload(filename: str, raw: bytes, replace: bool = False, as_base: bool =
       skipped: [{name, reason}] presets that couldn't be used, and why
       exists:  [{kind, name}]   already in the library (re-send with replace=True)
 
+      hidden:  int              presets kept only as parents because they're
+                                for printers you didn't pick
+
     as_base=True stores everything as parents only (for a slicer's whole
     built-in profile folder), so hundreds of vendor presets don't fill your lists.
+
+    printers=[names] keeps as choices only those printer presets, plus the print
+    and filament presets made for them. Everything else is still kept as a
+    parent (so your own presets can inherit from it), just not shown.
     """
     items = list(_iter_upload(filename, raw))
     if not items:
         raise ValueError("No slicer presets were found in that file")
 
-    report = {"added": [], "bases": [], "skipped": [], "exists": []}
+    report = {"added": [], "bases": [], "skipped": [], "exists": [], "hidden": 0}
     with _lock:
         # Keep every raw preset as a possible parent first, so a bundle that
         # contains both parents and children resolves in one upload.
@@ -239,12 +247,13 @@ def add_upload(filename: str, raw: bytes, replace: bool = False, as_base: bool =
         index = {**_bundled_index(), **_uploaded_index()}
         lib = load_library()
         lib.setdefault("pending", [])
+        keep = _printer_filter(printers, index) if printers is not None else None
         for inner, data in items:
             name = data["name"]
             if as_base or str(data.get("instantiation", "true")).lower() == "false":
                 report["bases"].append(name)          # a parent only, not a choice
                 continue
-            _add_one(data, inner, index, lib, replace, report)
+            _add_one(data, inner, index, lib, replace, report, keep)
 
         # Presets uploaded earlier whose parent was missing may resolve now
         # (e.g. you uploaded your presets first and the base profiles second).
@@ -262,7 +271,44 @@ def add_upload(filename: str, raw: bytes, replace: bool = False, as_base: bool =
     return report
 
 
-def _add_one(data: dict, inner: str, index: dict, lib: dict, replace: bool, report: dict) -> None:
+def _printer_filter(printers: list, index: dict):
+    """
+    Build the keep(kind, name, flattened_preset) test for an upload where you
+    picked your printers. Printer presets are matched by name; print and filament
+    presets by what they say they're compatible with (see compat.py).
+    """
+    chosen = set(printers)
+    pmap = {}
+    for name in chosen:
+        if name in index:
+            try:
+                pmap[name] = flatten(index[name], index)
+            except ValueError:
+                pass
+        else:   # already in your library (uploaded earlier)
+            meta = load_library().get("machine", {}).get(name)
+            if meta:
+                d = _read_json(config.PROFILES_DIR / "machine" / meta.get("file", _safe_filename(name)))
+                if d:
+                    pmap[name] = d
+
+    def keep(kind, name, full):
+        if kind == "machine":
+            return name in chosen or _is_users_own(name)
+        if _is_users_own(name):
+            return True          # your own presets always stay; only vendor ones are filtered
+        return compat.fits(full, pmap) if pmap else True
+    return keep
+
+
+def _is_users_own(name: str) -> bool:
+    """True for presets you made yourself (exports say "from": "User")."""
+    raw = _read_json(config.PROFILES_DIR / "base" / _safe_filename(name)) or {}
+    return str(raw.get("from", "")).lower() == "user"
+
+
+def _add_one(data: dict, inner: str, index: dict, lib: dict, replace: bool, report: dict,
+             keep=None) -> None:
     """Flatten one preset and store it in the library (or note why not)."""
     name = data["name"]
     kind = classify(data, inner)
@@ -277,6 +323,11 @@ def _add_one(data: dict, inner: str, index: dict, lib: dict, replace: bool, repo
         if "wasn't found" in str(e) and name not in lib["pending"]:
             lib["pending"].append(name)          # retried after later uploads
         return
+    if keep is not None and not keep(kind, name, full):
+        report["hidden"] = report.get("hidden", 0) + 1   # kept as a parent only
+        return
+    # Remember what it said it was for, so "Tidy up" can filter it later.
+    compat_info = {k: full[k] for k in _COMPAT_KEYS if full.get(k)}
     for k in _COMPAT_KEYS:
         if k in full:
             full[k] = [] if isinstance(full[k], list) else ""
@@ -295,9 +346,83 @@ def _add_one(data: dict, inner: str, index: dict, lib: dict, replace: bool, repo
     entry["file"] = dest.name
     entry["added"] = datetime.date.today().isoformat()
     entry["tested"] = None                   # set after the test slice
+    entry["compat"] = compat_info
     # First preset of a kind becomes the default automatically.
     lib["defaults"].setdefault(kind, name)
     report["added"].append({"kind": kind, "name": name})
+
+
+def inspect_upload(filename: str, raw: bytes) -> dict:
+    """
+    Look inside an upload without storing anything: which printer presets it
+    holds (so the page can ask which ones you have) and how many of each kind.
+    """
+    items = list(_iter_upload(filename, raw))
+    if not items:
+        raise ValueError("No slicer presets were found in that file")
+    index = {**_bundled_index(), **_uploaded_index(), **{d["name"]: d for _, d in items}}
+    counts = {"machine": 0, "process": 0, "filament": 0}
+    printers = []
+    for inner, data in items:
+        kind = classify(data, inner)
+        if kind:
+            counts[kind] += 1
+        if kind == "machine" and str(data.get("instantiation", "true")).lower() != "false":
+            try:
+                full = flatten(data, index)
+            except ValueError:
+                full = data
+            printers.append({"name": data["name"],
+                             "model": full.get("printer_model") or "",
+                             "nozzle": _first(full.get("nozzle_diameter"))})
+    printers.sort(key=lambda p: p["name"].lower())
+    return {"counts": counts, "printers": printers,
+            "yours": sorted(load_library().get("machine", {}).keys())}
+
+
+def prune(printers: list, dry_run: bool = True) -> dict:
+    """
+    Tidy up: keep only the printers you picked and the print/filament profiles
+    made for them. Everything removed goes to trash/ (recoverable) and stays
+    available as a parent. dry_run=True only counts what would go.
+    """
+    chosen = set(printers)
+    if not chosen:
+        raise ValueError("Pick at least one printer to keep")
+    with _lock:
+        lib = load_library()
+        index = {**_bundled_index(), **_uploaded_index()}
+        pmap = {}
+        for name in chosen:
+            meta = lib["machine"].get(name)
+            d = _read_json(config.PROFILES_DIR / "machine" / meta["file"]) if meta else None
+            if d:
+                pmap[name] = d
+        if not pmap:
+            raise ValueError("None of those printers are in your library")
+        drop = {"machine": [n for n in lib["machine"] if n not in chosen and not _is_users_own(n)],
+                "process": [], "filament": []}
+        for kind in ("process", "filament"):
+            for name, meta in lib[kind].items():
+                if _is_users_own(name):
+                    continue          # never tidy away presets you made yourself
+                info = meta.get("compat")
+                if info is None:      # added before compatibility was recorded
+                    raw = _read_json(config.PROFILES_DIR / "base" / _safe_filename(name))
+                    try:
+                        full = flatten(raw, index) if raw else {}
+                    except ValueError:
+                        full = {}
+                    info = {k: full[k] for k in _COMPAT_KEYS if full.get(k)}
+                if not compat.fits(info, pmap):
+                    drop[kind].append(name)
+        counts = {k: len(v) for k, v in drop.items()}
+        if dry_run:
+            return {"would_remove": counts}
+    for kind, names in drop.items():
+        for name in names:
+            delete(kind, name)
+    return {"removed": counts}
 
 
 def add_bundled_printer(name: str) -> dict:

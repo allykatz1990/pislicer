@@ -293,11 +293,13 @@ def get_profiles():
 
 @app.post("/api/profiles/upload")
 def upload_profiles(file: UploadFile = File(...), replace: bool = Form(False),
-                    as_base: bool = Form(False)):
+                    as_base: bool = Form(False), printers: str = Form("")):
+    """printers: JSON list of printer names to keep (from the inspect step), or empty."""
     raw = file.file.read(60 * 1024 * 1024 + 1)
     try:
+        chosen = json.loads(printers) if printers else None
         report = profiles.add_upload(file.filename or "preset.json", raw, replace=replace,
-                                     as_base=as_base)
+                                     as_base=as_base, printers=chosen)
     except (ValueError, OSError) as e:
         raise HTTPException(400, str(e))
     report["tests"] = _queue_tests(report["added"])
@@ -330,6 +332,26 @@ def _queue_tests(added: list) -> list:
         except ValueError as e:
             out.append({**item, "job": None, "note": str(e)})
     return out
+
+
+@app.post("/api/profiles/inspect")
+def inspect_profiles(file: UploadFile = File(...)):
+    """Step 1 of an upload: which printers are in this file? Stores nothing."""
+    raw = file.file.read(60 * 1024 * 1024 + 1)
+    try:
+        return profiles.inspect_upload(file.filename or "preset.json", raw)
+    except (ValueError, OSError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/profiles/prune")
+async def prune_profiles(request: Request):
+    """Tidy up: keep only presets for the printers you picked (dry_run first)."""
+    b = await request.json()
+    try:
+        return profiles.prune(b.get("printers") or [], dry_run=bool(b.get("dry_run", True)))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.post("/api/profiles/update")

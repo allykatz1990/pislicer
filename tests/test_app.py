@@ -303,3 +303,66 @@ def test_anycubic_bundles_with_base_profiles():
                                                   "filament_type": ["ASA"]}})
     r = client.post("/api/profiles/upload", files={"file": ("ASA.anycubic_filament", fil)})
     assert {"kind": "filament", "name": "iSANMATE ASA"} in r.json()["added"]
+
+
+def _vendor_zip():
+    """A small 'built-in vendor folder': two printers, processes and filaments for each."""
+    buf = io.BytesIO()
+    presets = [
+        {"type": "machine", "name": "VX Base", "instantiation": "false", "nozzle_diameter": ["0.4"],
+         "printable_area": ["0x0", "250x0", "250x250", "0x250"]},
+        {"type": "machine", "name": "VX S1 0.4 nozzle", "inherits": "VX Base", "instantiation": "true",
+         "printer_model": "VX S1", "printer_notes": "PRINTER_MODEL_VX_S1"},
+        {"type": "machine", "name": "VX Max 0.6 nozzle", "inherits": "VX Base", "instantiation": "true",
+         "printer_model": "VX Max", "printer_notes": "PRINTER_MODEL_VX_MAX", "nozzle_diameter": ["0.6"]},
+        {"type": "process", "name": "0.20 @VX S1", "instantiation": "true", "layer_height": "0.2",
+         "compatible_printers": ["VX S1 0.4 nozzle"]},
+        {"type": "process", "name": "0.30 @VX Max", "instantiation": "true", "layer_height": "0.3",
+         "compatible_printers": ["VX Max 0.6 nozzle"]},
+        {"type": "filament", "name": "VX PLA @S1", "instantiation": "true", "filament_type": ["PLA"],
+         "compatible_printers_condition": "printer_notes=~/.*PRINTER_MODEL_VX_S1.*/ and nozzle_diameter[0]==0.4"},
+        {"type": "filament", "name": "VX PLA @Max", "instantiation": "true", "filament_type": ["PLA"],
+         "compatible_printers_condition": "printer_notes=~/.*PRINTER_MODEL_VX_MAX.*/"},
+        {"type": "filament", "name": "VX Generic PETG", "instantiation": "true", "filament_type": ["PETG"]},
+    ]
+    with zipfile.ZipFile(buf, "w") as z:
+        for p in presets:
+            z.writestr(f"VX/{p['type']}/{p['name']}.json", json.dumps(p))
+    return buf.getvalue()
+
+
+def test_pick_printer_on_upload_and_tidy_up():
+    data = _vendor_zip()
+    info = client.post("/api/profiles/inspect", files={"file": ("VX.zip", data)}).json()
+    assert [p["name"] for p in info["printers"]] == ["VX Max 0.6 nozzle", "VX S1 0.4 nozzle"]
+    assert info["counts"] == {"machine": 3, "process": 2, "filament": 3}
+
+    r = client.post("/api/profiles/upload", files={"file": ("VX.zip", data)},
+                    data={"printers": json.dumps(["VX S1 0.4 nozzle"])}).json()
+    added = {a["name"] for a in r["added"]}
+    assert added == {"VX S1 0.4 nozzle", "0.20 @VX S1", "VX PLA @S1", "VX Generic PETG"}
+    assert r["hidden"] == 3
+
+    # "Import everything", then tidy up to the S1 only.
+    r = client.post("/api/profiles/upload", files={"file": ("VX.zip", data)},
+                    data={"replace": "true"}).json()
+    assert "VX Max 0.6 nozzle" in {a["name"] for a in r["added"]}
+    dry = client.post("/api/profiles/prune", json={"printers": ["VX S1 0.4 nozzle"], "dry_run": True}).json()
+    assert dry["would_remove"]["process"] >= 1 and dry["would_remove"]["filament"] >= 1
+    done = client.post("/api/profiles/prune", json={"printers": ["VX S1 0.4 nozzle"], "dry_run": False}).json()
+    prof = client.get("/api/profiles").json()
+    # The ticked printer stays, plus the user's own "My Kobra S1" from an earlier test.
+    assert {m["name"] for m in prof["machine"]} == {"VX S1 0.4 nozzle", "My Kobra S1"}
+    procs = {p["name"] for p in prof["process"]}
+    assert "0.30 @VX Max" not in procs and "0.20 @VX S1" in procs
+    fils = {p["name"] for p in prof["filament"]}
+    assert "VX PLA @Max" not in fils and "VX PLA @S1" in fils and "VX Generic PETG" in fils
+    assert done["removed"]["machine"] >= 1
+
+
+def test_tidy_keeps_users_own_presets():
+    mine = {"name": "My ASA tuned", "from": "User", "inherits": "0.30 @VX Max", "wall_loops": "5"}
+    client.post("/api/profiles/upload", files={"file": ("m.json", json.dumps(mine).encode())})
+    client.post("/api/profiles/prune", json={"printers": ["VX S1 0.4 nozzle"], "dry_run": False})
+    procs = {p["name"] for p in client.get("/api/profiles").json()["process"]}
+    assert "My ASA tuned" in procs

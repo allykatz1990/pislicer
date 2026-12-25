@@ -403,34 +403,62 @@ async function renderProfiles() {
       <label class="pick"><input type="file" id="presetFile">
         <b>Upload presets</b><span>.json, .zip, .orca_printer, .anycubic_printer, .anycubic_filament …</span></label>
       <label><input type="checkbox" id="replace"> Replace profiles with the same name</label>
-      <label><input type="checkbox" id="asBase"> These are a slicer's built-in profiles (keep them as parents only)</label>
-      <p class="muted small">Anycubic Slicer Next users: upload its built-in Anycubic profile folder (zipped) with that box ticked,
-        then your own presets. Order doesn't matter: presets waiting on a parent finish when it arrives.</p>
+      <label><input type="checkbox" id="asBase"> Keep everything in this file as parents only (show none of it)</label>
+      <p class="muted small">A file with presets for many printers (like a slicer's zipped built-in Anycubic folder)
+        asks which printer you have. Order doesn't matter: presets waiting on a parent finish when it arrives.</p>
       <div id="report"></div>
     </div>
     ${!P.machine.length ? `
       <div class="card"><b>Or pick your printer from OrcaSlicer's list</b>
         <input id="printerSearch" placeholder="Search, e.g. Kobra S1">
         <div id="printerList" class="list small"></div></div>` : ""}
+    ${P.machine.length > 1 ? `
+      <div class="card"><b>Tidy up</b>
+        <p class="muted small">Tick the printer(s) you have. Built-in printers you don't tick, and built-in print and
+          filament profiles that aren't for the ticked ones, move to the trash on the Pi. Presets you made yourself always stay.</p>
+        <div id="tidyList" class="list small" style="max-height:40vh;overflow:auto">${P.machine.map((m) =>
+          `<label class="item" style="display:flex;gap:10px;align-items:center;color:var(--text)">
+             <input type="checkbox" value="${esc(m.name)}" ${P.defaults.machine === m.name ? "checked" : ""}>${esc(m.label)}</label>`).join("")}</div>
+        <button class="btn big" id="tidy">Keep only these printers' profiles</button>
+      </div>` : ""}
     ${section("process", "Print profiles")}
     ${section("filament", "Filament profiles")}
     ${section("machine", "Printers")}`;
 
+  // Upload, step 1: look inside the file. If it holds presets for several
+  // printers (a slicer's built-in folder, a big bundle), ask which printers you
+  // have, so only presets for those become choices. Everything else is kept
+  // quietly as parents for your own presets.
   $("#presetFile").onchange = async (e) => {
     const f = e.target.files[0];
     if (!f) return;
-    const fd = new FormData();
-    fd.append("file", f);
-    fd.append("replace", $("#replace").checked ? "true" : "false");
-    fd.append("as_base", $("#asBase").checked ? "true" : "false");
-    $("#report").innerHTML = `<p class="muted">Uploading…</p>`;
+    $("#report").innerHTML = `<p class="muted">Reading ${esc(f.name)}…</p>`;
+    let info;
     try {
-      const r = await fetch("/api/profiles/upload", { method: "POST", body: fd });
-      const rep = await r.json();
-      if (!r.ok) throw new Error(rep.detail || "Upload failed");
-      $("#report").innerHTML = uploadReport(rep);
-      setTimeout(renderProfiles, 4000);     // test slices finish in the background
-    } catch (err) { $("#report").innerHTML = `<p class="err">${esc(err.message)}</p>`; }
+      const fd = new FormData();
+      fd.append("file", f);
+      const r = await fetch("/api/profiles/inspect", { method: "POST", body: fd });
+      info = await r.json();
+      if (!r.ok) throw new Error(info.detail || "Couldn't read that file");
+    } catch (err) { $("#report").innerHTML = `<p class="err">${esc(err.message)}</p>`; return; }
+    if (info.printers.length >= 2 && !$("#asBase").checked) showPrinterPicker(f, info);
+    else uploadPresets(f, null);
+  };
+
+  // Tidy up presets that were imported for printers you don't have.
+  if ($("#tidy")) $("#tidy").onclick = async () => {
+    const keep = [...document.querySelectorAll("#tidyList input:checked")].map((c) => c.value);
+    if (!keep.length) { toast("Tick the printer(s) you have", true); return; }
+    try {
+      const dry = await api("/profiles/prune", { json: { printers: keep, dry_run: true } });
+      const w = dry.would_remove;
+      if (!w.machine && !w.process && !w.filament) { toast("Nothing to tidy: everything fits those printers"); return; }
+      if (!confirm(`Move ${w.machine} printer, ${w.process} print and ${w.filament} filament profiles to the trash on the Pi? ` +
+                   `They stay available as parents, and the trash can be restored by hand.`)) return;
+      const done = await api("/profiles/prune", { json: { printers: keep, dry_run: false } });
+      toast(`Tidied: ${done.removed.machine + done.removed.process + done.removed.filament} profiles moved to the trash`);
+      renderProfiles();
+    } catch (err) { toast(err.message, true); }
   };
 
   el.querySelectorAll("[data-a]").forEach((b) => b.onclick = async () => {
@@ -473,10 +501,63 @@ async function renderProfiles() {
   }
 }
 
+// Upload, step 2 (only for files with several printers): pick yours.
+function showPrinterPicker(file, info) {
+  const yours = new Set(info.yours || []);
+  const c = info.counts;
+  $("#report").innerHTML = `
+    <div class="card">
+      <b>Which printer(s) do you have?</b>
+      <p class="muted small">This file has ${c.machine} printer, ${c.process} print and ${c.filament} filament presets.
+        Only the ones for the printers you tick will show up. The rest are kept out of sight as parents.</p>
+      <input id="pickSearch" placeholder="Search, e.g. Kobra S1 0.4">
+      <div id="pickList" class="list small" style="max-height:45vh;overflow:auto"></div>
+      <button class="btn primary big" id="pickGo">Import for the ticked printers</button>
+      <button class="btn big" id="pickAll">Import everything</button>
+    </div>`;
+  const ticked = new Set(info.printers.filter((p) => yours.has(p.name)).map((p) => p.name));
+  const draw = () => {
+    const q = $("#pickSearch").value.toLowerCase();
+    $("#pickList").innerHTML = info.printers
+      .filter((p) => (p.name + " " + p.model).toLowerCase().includes(q))
+      .map((p) => `<label class="item" style="display:flex;gap:10px;align-items:center;color:var(--text)">
+          <input type="checkbox" value="${esc(p.name)}" ${ticked.has(p.name) ? "checked" : ""}>
+          <span>${esc(p.name)}${p.nozzle ? ` <span class="muted">· ${esc(p.nozzle)} mm nozzle</span>` : ""}</span></label>`).join("")
+      || `<p class="muted">No match</p>`;
+    $("#pickList").querySelectorAll("input").forEach((cb) => cb.onchange = () => {
+      cb.checked ? ticked.add(cb.value) : ticked.delete(cb.value);
+    });
+  };
+  $("#pickSearch").oninput = draw;
+  draw();
+  $("#pickGo").onclick = () => {
+    if (!ticked.size) { toast("Tick at least one printer", true); return; }
+    uploadPresets(file, [...ticked]);
+  };
+  $("#pickAll").onclick = () => uploadPresets(file, null);
+}
+
+async function uploadPresets(file, printers) {
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("replace", $("#replace").checked ? "true" : "false");
+  fd.append("as_base", $("#asBase").checked ? "true" : "false");
+  if (printers) fd.append("printers", JSON.stringify(printers));
+  $("#report").innerHTML = `<p class="muted">Uploading…</p>`;
+  try {
+    const r = await fetch("/api/profiles/upload", { method: "POST", body: fd });
+    const rep = await r.json();
+    if (!r.ok) throw new Error(rep.detail || "Upload failed");
+    $("#report").innerHTML = uploadReport(rep);
+    setTimeout(renderProfiles, 4000);     // test slices finish in the background
+  } catch (err) { $("#report").innerHTML = `<p class="err">${esc(err.message)}</p>`; }
+}
+
 function uploadReport(r) {
   const parts = [];
   if (r.added.length) parts.push(`<p class="okc">Added: ${r.added.map((a) => esc(a.name)).join(", ")}</p>`);
   if (r.bases.length) parts.push(`<p class="muted small">Kept as base profiles: ${r.bases.length}</p>`);
+  if (r.hidden) parts.push(`<p class="muted small">Kept out of sight (other printers): ${r.hidden}</p>`);
   if (r.exists.length) parts.push(`<p class="warn">Already in the library (tick Replace to update): ${r.exists.map((a) => esc(a.name)).join(", ")}</p>`);
   r.skipped.forEach((s) => parts.push(`<p class="err small">${esc(s.name)}: ${esc(s.reason)}</p>`));
   (r.tests || []).filter((t) => t.note).forEach((t) => parts.push(`<p class="muted small">${esc(t.name)}: ${esc(t.note)}</p>`));
