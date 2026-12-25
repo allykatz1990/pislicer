@@ -513,7 +513,11 @@ async function renderSettings() {
       <input id="pw" type="password" placeholder="New password">
     </div>
     <button class="btn primary big" id="save">Save</button>
-    <p class="muted small" style="margin-top:16px">Pi Slicer ${esc(s.version)} · OrcaSlicer ${esc(s.orca || "not found")}</p>`;
+    ${window.PiSlicerNative ? `<button class="btn big" id="appSetup">App setup (Pi address)</button>` : ""}
+    <p class="muted small" style="margin-top:16px">Pi Slicer ${esc(s.version)} · OrcaSlicer ${esc(s.orca || "not found")}${
+      window.PiSlicerNative ? ` · Android app ${esc(window.PiSlicerNative.version())}` : ""}</p>`;
+  // Inside the Android app: reopen its setup screen (to change the Pi's address).
+  if ($("#appSetup")) $("#appSetup").onclick = () => window.PiSlicerNative.openSetup();
 
   el.querySelectorAll("[data-test]").forEach((b) => b.onclick = async () => {
     const url = b.dataset.test === "spoolman" ? $("#sm").value : $("#mr").value;

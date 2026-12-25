@@ -1,0 +1,34 @@
+plugins { id "com.android.application" }
+
+// Signing: if android/keystore.properties exists (or CI writes one from secrets),
+// the release APK is signed with your key, so updates install over the old app.
+// Without it, the APK is signed with a debug key so it still installs.
+def ks = new Properties()
+def ksFile = rootProject.file("keystore.properties")
+if (ksFile.exists()) ksFile.withInputStream { ks.load(it) }
+
+android {
+    namespace "net.pislicer.app"
+    compileSdk 35
+    buildToolsVersion "35.0.0"
+    defaultConfig {
+        applicationId "net.pislicer.app"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "0.1.0"
+    }
+    signingConfigs {
+        release {
+            storeFile rootProject.file(ks["storeFile"] ?: "pislicer.keystore")
+            storePassword ks["storePassword"]
+            keyAlias ks["keyAlias"]
+            keyPassword ks["keyPassword"]
+        }
+    }
+    buildTypes {
+        release { minifyEnabled false; signingConfig ksFile.exists() ? signingConfigs.release : signingConfigs.debug }
+    }
+    buildFeatures { buildConfig true }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}

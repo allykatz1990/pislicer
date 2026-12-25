@@ -1,0 +1,62 @@
+# Builds the Pi Slicer Android app (android/) and, for a version tag like v0.1.0,
+# attaches pislicer.apk to that GitHub release.
+#
+# Signing: add these repository secrets to sign with your own key, so later
+# versions install over earlier ones without uninstalling:
+#   ANDROID_KEYSTORE_BASE64  (base64 of your .keystore file)
+#   ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+# Without them the APK is signed with a throwaway debug key (still installs).
+name: Android APK
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["android/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Use the signing key from secrets, if there is one
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > android/pislicer.keystore
+            printf 'storeFile=pislicer.keystore\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$KS_PASS" "$KEY_ALIAS" "$KEY_PASS" > android/keystore.properties
+            echo "Signing with your key"
+          else
+            echo "No signing secrets: using a debug key"
+          fi
+      - name: Build APK
+        working-directory: android
+        run: gradle --no-daemon assembleRelease
+      - name: Rename
+        run: cp android/app/build/outputs/apk/release/app-release.apk pislicer.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pislicer-apk
+          path: pislicer.apk
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: pislicer.apk
+          generate_release_notes: true

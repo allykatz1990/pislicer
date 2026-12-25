@@ -74,6 +74,36 @@ To update to a newer version: `git pull && sudo ./install.sh`.
 3. **Slice** tab: choose a file, set copies, pick a profile, tap **Slice**.
 4. On Android, Chrome's menu → **Add to Home screen** installs it as an app.
 
+## Android app
+
+The app is a thin wrapper around the same page, so it rarely needs updating.
+Download `pislicer.apk` from the [latest release](../../releases/latest) on your
+phone and install it (Android asks you to allow installs from your browser or
+file manager the first time).
+
+On first launch it asks for:
+
+- **Pi Slicer address**, e.g. `192.168.1.40:8090` or your Tailscale name
+  (`http://` and port 8090 are added if you leave them out).
+- **Printer address** (optional), e.g. `192.168.1.20` (port 7125 is added).
+- **Spoolman address** (optional), as the Pi reaches it, e.g. `localhost` if
+  Spoolman runs on the same Pi (port 7912 is added).
+
+Tap **Go**: it checks the Pi answers, sends the printer and Spoolman addresses to
+the Pi's settings, and opens the page. What the app adds over a browser tab:
+
+- **Share to Pi Slicer** from any app (Files, Chrome, Gmail, chat apps, including
+  STLs that arrive as `.txt`). It uploads to the Pi and opens with the file loaded.
+  No HTTPS needed.
+- **Download G-code** opens Android's **Save** picker, where a plugged-in USB-C
+  drive shows up, so the file goes straight onto the drive.
+- **App setup** on the page's Settings tab changes the Pi's address later.
+
+Build it yourself with Docker only: `android/build.sh`. Releases built by GitHub
+Actions are signed with your own key if you add the signing secrets listed in
+`.github/workflows/android.yml`; otherwise with a debug key, which means a new
+version may need the old app uninstalled first.
+
 ## Running on a Pi that does other things
 
 The container is limited to some CPU cores and memory (`SLICER_CPUS`,
@@ -129,7 +159,6 @@ Settings page.
 - Headless OrcaSlicer can't render plate thumbnails, so the printer's screen may
   show no picture for these files.
 - No in-page G-code preview yet.
-- Android app wrapper (native Share target and Save-to-USB picker) is planned.
 
 ## Development
 
