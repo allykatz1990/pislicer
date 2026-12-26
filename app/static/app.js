@@ -395,7 +395,10 @@ function jobCard(job) {
        <button class="btn primary big" data-act="release">Keep it anyway</button>`
     : `<a class="btn primary big" style="display:block;text-align:center;text-decoration:none" href="/api/jobs/${job.id}/download" download="${esc(job.gcode)}">Download G-code</a>
        ${canShare ? `<button class="btn big" data-act="share">Save to…</button>` : ""}
-       ${S.features.printer.ok ? `<div class="row"><button class="btn" style="flex:1" data-act="send">Send to printer</button>
+       ${S.features.printer.ok ? `
+         <label class="small"><input type="checkbox" data-level ${localStorage.getItem("ps_level") === "1" ? "checked" : ""}>
+           Level the bed first (for Send and print)</label>
+         <div class="row"><button class="btn" style="flex:1" data-act="send">Send to printer</button>
          <button class="btn" style="flex:1" data-act="print">Send and print</button></div>` : ""}`;
   const fixedNote = (job.auto_fixed || []).length
     ? `<p class="muted small">OrcaSlicer refused ${esc([...new Set(job.auto_fixed.map((f) => f.key))].join(", "))} from your profile,
@@ -440,8 +443,15 @@ function wireJobCard(job, box) {
       }
       if (act === "send") { await api(`/jobs/${job.id}/send`, { json: { start: false } }); toast("Sent to the printer"); }
       if (act === "print") {
-        if (!confirm("Send this to the printer and start printing now?")) return;
-        await api(`/jobs/${job.id}/send`, { json: { start: true } }); toast("Sent. The print is starting.");
+        // The leveling box is remembered on this phone for next time.
+        const level = !!(box.querySelector("[data-level]") || {}).checked;
+        localStorage.setItem("ps_level", level ? "1" : "0");
+        if (!confirm(`Send this to the printer and start printing now${level ? ", leveling the bed first" : ", without leveling"}?`)) return;
+        b.disabled = true;
+        try {
+          await api(`/jobs/${job.id}/send`, { json: { start: true, level } });
+          toast(level ? "Sent. The printer levels the bed, then prints." : "Sent. The print is starting.");
+        } finally { b.disabled = false; }
       }
     } catch (e) { if (e.name !== "AbortError") toast(e.message, true); }
   });
@@ -707,6 +717,12 @@ async function renderSettings() {
         <button class="btn sm" data-test="moonraker">Test</button></div>
     </div>
     <div class="card">
+      <b>Printer SSH password</b> <span class="small muted">${s.settings.printer_ssh_password ? "set" : "Rinkhals standard"}</span>
+      <p class="muted small">Only for "Level the bed first" on a Rinkhals printer. Leave empty to use Rinkhals' standard login.
+        Type a single space to go back to it.</p>
+      <input id="sshpw" type="password" placeholder="Printer SSH password">
+    </div>
+    <div class="card">
       <b>Password</b> <span class="small muted">${s.settings.app_password ? "set" : "off"}</span>
       <p class="muted small">Optional. Leave empty to keep the current setting. Type a single space to remove it.</p>
       <input id="pw" type="password" placeholder="New password">
@@ -731,6 +747,8 @@ async function renderSettings() {
     const body = { spoolman_url: $("#sm").value, moonraker_url: $("#mr").value };
     const pw = $("#pw").value;
     if (pw) body.app_password_new = pw.trim();
+    const sshpw = $("#sshpw").value;
+    if (sshpw) body.printer_ssh_password_new = sshpw.trim();
     try { await api("/settings", { json: body }); toast("Saved"); await refreshFeatures(); renderSettings(); }
     catch (e) { toast(e.message, true); }
   };

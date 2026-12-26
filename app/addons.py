@@ -134,14 +134,73 @@ def loaded_spool_slots() -> dict:
     return _cached(("slots", url), fetch) or {}
 
 
-def send_to_printer(gcode_path, start: bool = False) -> dict:
+# ---------------------------------------------------------------------------
+# "Level the bed first" (Rinkhals printers)
+# ---------------------------------------------------------------------------
+# A print file can't ask an Anycubic Kobra to level: its firmware skips
+# leveling commands in print files. A print started through Moonraker on
+# Rinkhals is handed to Anycubic's own print start, with auto_leveling taken
+# from the Rinkhals Moonraker app setting "mqtt_print_auto_leveling", which
+# Rinkhals reads fresh for every print (kobra.py, mqtt_print_file). So the Pi
+# signs in to the printer over SSH (Rinkhals has it built in) and sets that one
+# setting just before it starts the print. The same leveling as the printer
+# screen's own "auto leveling" option runs.
+
+RINKHALS_TOOLS = ". /useremain/rinkhals/.current/tools.sh"
+RINKHALS_LOGIN = ("root", "rockchip")          # Rinkhals' documented standard login
+
+
+def _printer_host() -> str:
+    from urllib.parse import urlparse
+    host = urlparse(config.get("moonraker_url")).hostname
+    if not host:
+        raise ValueError("No printer address is set (Settings)")
+    return host
+
+
+def set_leveling(on: bool) -> None:
+    """Switch Rinkhals' "Auto leveling when starting prints" setting, and check it took."""
+    import paramiko                               # only needed for this feature
+    value = "True" if on else "False"
+    password = config.get("printer_ssh_password") or RINKHALS_LOGIN[1]
+    ssh = paramiko.SSHClient()
+    # A printer on your own network; its host key isn't known ahead of time.
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        ssh.connect(_printer_host(), port=22, username=RINKHALS_LOGIN[0], password=password,
+                    timeout=8, banner_timeout=8, auth_timeout=8,
+                    look_for_keys=False, allow_agent=False)
+    except paramiko.AuthenticationException:
+        raise ValueError("The printer refused the SSH login. If you changed its SSH "
+                         "password, enter it in Settings.")
+    except Exception as e:                        # noqa: BLE001
+        raise ValueError(f"Couldn't reach the printer over SSH ({e.__class__.__name__}). "
+                         "Leveling needs Rinkhals on the printer.")
+    try:
+        cmd = (f"{RINKHALS_TOOLS} && set_app_property 40-moonraker mqtt_print_auto_leveling {value}"
+               f" && get_app_property 40-moonraker mqtt_print_auto_leveling")
+        _, out, err = ssh.exec_command(cmd, timeout=15)
+        result = out.read().decode(errors="replace").strip().splitlines()
+        if not result or result[-1].strip() != value:
+            raise ValueError("The printer didn't take the leveling setting. "
+                             "Is Rinkhals installed and up to date?")
+    finally:
+        ssh.close()
+
+
+def send_to_printer(gcode_path, start: bool = False, level=None) -> dict:
     """
     Upload one G-code file to the printer through Moonraker. One request, no
     polling. start=True also starts the print (the page asks you to confirm).
+    level=True/False sets "level the bed first" for this print (Rinkhals only);
+    if that can't be set, nothing is sent, so a print never starts on the
+    wrong setting.
     """
     url = config.get("moonraker_url").rstrip("/")
     if not url:
         raise ValueError("No printer address is set (Settings)")
+    if start and level is not None:
+        set_leveling(bool(level))
     with open(gcode_path, "rb") as fh:
         r = requests.post(f"{url}/server/files/upload",
                           files={"file": (gcode_path.name, fh, "application/octet-stream")},

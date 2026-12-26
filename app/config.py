@@ -59,6 +59,10 @@ _EDITABLE = {
     "spoolman_url": "SPOOLMAN_URL",     # e.g. http://192.168.1.10:7912  (optional)
     "moonraker_url": "MOONRAKER_URL",   # e.g. http://192.168.1.20:7125 (optional)
     "app_password": "APP_PASSWORD",     # optional page password
+    # Rinkhals printers only: the printer's SSH password, used to switch "level
+    # the bed first" per print (addons.set_leveling). Empty = Rinkhals' own
+    # standard login (root / rockchip).
+    "printer_ssh_password": "PRINTER_SSH_PASSWORD",
 }
 
 _lock = threading.Lock()
@@ -90,6 +94,7 @@ def all_editable() -> dict:
     """Every editable setting with its current value (password hidden)."""
     out = {k: get(k) for k in _EDITABLE}
     out["app_password"] = "set" if out["app_password"] else ""
+    out["printer_ssh_password"] = "set" if out["printer_ssh_password"] else ""   # never sent back
     return out
 
 
@@ -99,5 +104,6 @@ def save(changes: dict) -> None:
         saved = _saved()
         for k, v in changes.items():
             if k in _EDITABLE:
-                saved[k] = (v or "").strip().rstrip("/")
+                v = (v or "").strip()
+                saved[k] = v if k.endswith("password") else v.rstrip("/")
         SETTINGS_FILE.write_text(json.dumps(saved, indent=2))

@@ -38,7 +38,7 @@ from fastapi.staticfiles import StaticFiles
 from . import addons, config, jobs, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -170,6 +170,8 @@ async def set_settings(request: Request):
     changes = {k: body[k] for k in ("spoolman_url", "moonraker_url") if k in body}
     if body.get("app_password_new") is not None:
         changes["app_password"] = body["app_password_new"]
+    if body.get("printer_ssh_password_new") is not None:
+        changes["printer_ssh_password"] = body["printer_ssh_password_new"]
     for k in ("spoolman_url", "moonraker_url"):
         v = (changes.get(k) or "").strip()
         if v and not re.match(r"^https?://", v):
@@ -298,7 +300,9 @@ async def send(job_id: str, request: Request):
     body = await request.json() if request.headers.get("content-length") not in (None, "0") else {}
     try:
         path = jobs.gcode_path(job_id)
-        result = addons.send_to_printer(path, start=bool(body.get("start")))
+        level = body.get("level")
+        result = addons.send_to_printer(path, start=bool(body.get("start")),
+                                        level=None if level is None else bool(level))
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception:

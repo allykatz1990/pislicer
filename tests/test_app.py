@@ -578,3 +578,45 @@ def test_bed_plate_is_always_set_and_remembered_per_printer():
     t = client.get("/api/temperatures", params=base).json()     # remembered for this printer
     assert t["bed_type"] == "High Temp Plate" and t["bed"] == 70
     assert client.get("/api/temperatures", params={**base, "plate": "Cool Plate"}).json()["bed"] == 35
+
+
+def test_level_first_switches_rinkhals_setting_before_printing(monkeypatch):
+    """Send and print with leveling: the Rinkhals setting is set over SSH first, then the upload."""
+    import paramiko
+    from app import addons, config as _cfg
+    calls = []
+
+    class FakeSSH:
+        def set_missing_host_key_policy(self, p): pass
+        def connect(self, host, **kw): calls.append(("connect", host, kw["username"], kw["password"]))
+        def exec_command(self, cmd, timeout=None):
+            calls.append(("cmd", cmd))
+            value = cmd.split("mqtt_print_auto_leveling ")[1].split()[0]
+            return None, io.BytesIO(value.encode() + b"\n"), io.BytesIO(b"")
+        def close(self): pass
+
+    monkeypatch.setattr(paramiko, "SSHClient", FakeSSH)
+    monkeypatch.setattr(addons.requests, "post", lambda *a, **k: (calls.append(("upload", k["data"]["print"])),
+                                                                 type("R", (), {"ok": True, "json": lambda s: {}})())[1])
+    monkeypatch.setattr(_cfg, "get", lambda k: {"moonraker_url": "http://192.168.2.50:7125"}.get(k, ""))
+    g = TMP / "lvl.gcode"; g.write_text("G1 X1\n")
+    addons.send_to_printer(g, start=True, level=True)
+    assert calls[0] == ("connect", "192.168.2.50", "root", "rockchip")
+    assert "set_app_property 40-moonraker mqtt_print_auto_leveling True" in calls[1][1]
+    assert calls[2] == ("upload", "true")
+
+    # If the setting can't be switched, nothing is sent.
+    calls.clear()
+    monkeypatch.setattr(FakeSSH, "exec_command", lambda self, cmd, timeout=None:
+                        (None, io.BytesIO(b"sh: tools.sh: not found\n"), io.BytesIO(b"")))
+    with pytest.raises(ValueError):
+        addons.send_to_printer(g, start=True, level=False)
+    assert not [c for c in calls if c[0] == "upload"]
+
+
+def test_ssh_password_is_never_sent_back():
+    client.post("/api/settings", json={"printer_ssh_password_new": "hunter2"})
+    s = client.get("/api/settings").json()["settings"]
+    assert s["printer_ssh_password"] == "set"
+    client.post("/api/settings", json={"printer_ssh_password_new": " "})
+    assert client.get("/api/settings").json()["settings"]["printer_ssh_password"] == ""

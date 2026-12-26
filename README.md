@@ -152,6 +152,18 @@ Rinkhals, the printer already does that while printing.
 The Spoolman, printer and password settings can also be changed on the
 Settings page.
 
+## Level the bed first (Rinkhals printers)
+
+The job card's **Level the bed first** box makes *Send and print* level the bed
+before the print starts. A print file can't do this: the Anycubic firmware
+skips leveling commands in print files. Instead, just before starting the
+print, Pi Slicer signs in to the printer over SSH (built into Rinkhals) and
+sets Rinkhals' own *Auto leveling when starting prints* setting, which Rinkhals
+reads for every print it starts. It uses Rinkhals' standard login unless you
+enter another SSH password in Settings. If the setting can't be changed,
+nothing is sent. The setting stays as last set, which also applies to prints
+started from Mainsail or Fluidd.
+
 ## Known gaps
 
 - Not yet run against real OrcaSlicer on a Pi: the exact names of a few setting
