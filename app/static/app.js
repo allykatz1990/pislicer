@@ -206,6 +206,13 @@ function renderSlice() {
         ${num("walls", "Walls", "1", "profile")}
         ${tri("brim", "Brim")}
         ${num("brim_mm", "Brim width (mm)", "0.5", "5")}
+        <label>Bed plate<select id="t_plate" data-opt="bed_type" data-kind="plate">
+          <option value="Textured PEI Plate">Textured PEI</option>
+          <option value="High Temp Plate">Smooth PEI</option>
+          <option value="Cool Plate">Cool plate</option>
+          <option value="Textured Cool Plate">Textured cool plate</option>
+          <option value="Engineering Plate">Engineering plate</option>
+          <option value="Supertack Plate">SuperTack plate</option></select></label>
         <label>Nozzle (°C)<input type="number" inputmode="numeric" step="1" id="t_nozzle" data-opt="nozzle_temp"></label>
         <label>Bed (°C)<input type="number" inputmode="numeric" step="1" id="t_bed" data-opt="bed_temp"></label>
       </div>
@@ -243,7 +250,7 @@ function renderSlice() {
   $("#minus").onclick = () => { S.copies = Math.max(1, S.copies - 1); $("#copies").textContent = S.copies; };
   $("#plus").onclick = () => { S.copies = Math.min(50, S.copies + 1); $("#copies").textContent = S.copies; };
   el.querySelectorAll("#machines .chip").forEach((b) => b.onclick = () => {
-    S.machine = b.dataset.name; S.tempEdit = {}; renderSlice();
+    S.machine = b.dataset.name; S.tempEdit = {}; S.plate = null; renderSlice();
   });
   el.querySelectorAll("#processes .chip").forEach((b) => b.onclick = async () => {
     S.process = b.dataset.name; await loadRemembered(); renderSlice();
@@ -263,6 +270,8 @@ function renderSlice() {
   $("#addFree").onclick = (e) => { e.preventDefault(); $("#free").insertAdjacentHTML("beforeend", freeRow("", "")); };
   $("#go").onclick = startSlice;
   ["nozzle", "bed"].forEach((k) => { $("#t_" + k).oninput = (e) => { S.tempEdit[k] = e.target.value; }; });
+  // A different plate has its own bed temperature: show that one.
+  $("#t_plate").onchange = (e) => { S.plate = e.target.value; delete S.tempEdit.bed; loadTemps(); };
   loadTemps();
 }
 
@@ -271,13 +280,16 @@ function renderSlice() {
 // different filament or spool starts again from that filament's values.
 S.tempEdit = {};
 async function loadTemps() {
-  const q = new URLSearchParams({ machine: S.machine || "" });
+  const q = new URLSearchParams({ machine: S.machine || "", plate: S.plate || "" });
   if (S.spoolId != null) q.set("spool", S.spoolId); else if (S.filament) q.set("filament", S.filament);
   let t = {};
   try { t = await api("/temperatures?" + q); } catch { t = {}; }
+  const sel = $("#t_plate");
+  if (!sel) return;                         // the page moved on meanwhile
+  if (t.bed_type) sel.value = t.bed_type;   // the plate the Pi will use (last used on this printer)
   for (const k of ["nozzle", "bed"]) {
     const inp = $("#t_" + k);
-    if (!inp) return;                       // the page moved on meanwhile
+    if (!inp) return;
     inp.dataset.profile = t[k] ?? "";
     inp.value = S.tempEdit[k] ?? t[k] ?? "";
     inp.placeholder = t[k] == null ? "profile" : "";
@@ -301,6 +313,7 @@ function readOptions() {
     const key = inp.dataset.opt;
     if (inp.type === "checkbox") { if (inp.checked) o[key] = true; return; }
     if (inp.dataset.kind === "tri") { if (inp.value !== "") o[key] = inp.value === "1"; return; }
+    if (inp.dataset.kind === "plate") { o[key] = inp.value; return; }   // always sent, never left to Orca
     // A temperature box still showing the profile's own value isn't an override.
     if (inp.dataset.profile !== undefined && inp.value !== "" && Number(inp.value) === Number(inp.dataset.profile)) return;
     if (inp.value !== "") o[key] = Number(inp.value);

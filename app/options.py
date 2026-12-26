@@ -15,6 +15,13 @@ _NAME_OK = re.compile(r"^[a-z][a-z0-9_]{1,60}$")
 _BLOCKED = re.compile(r"gcode|script|post_process|_path$|^filename|^output")
 
 
+# OrcaSlicer's bed plate types (its "curr_bed_type" values). Each plate has its
+# own bed temperature in the filament profile, and the Kobra S1 levels at the
+# plate's temperature, so the plate has to be right.
+PLATES = ("Textured PEI Plate", "High Temp Plate", "Cool Plate", "Textured Cool Plate",
+          "Engineering Plate", "Supertack Plate")
+
+
 def _num(v, cast=float):
     if v is None or v == "":
         return None
@@ -54,6 +61,8 @@ def clean(opts: dict) -> dict:
     bed = _num(opts.get("bed_temp"), int)
     if bed is not None:
         o["bed_temp"] = max(0, min(130, bed))
+    if opts.get("bed_type") in PLATES:
+        o["bed_type"] = opts["bed_type"]
     free = {}
     for name, value in (opts.get("free_form") or {}).items():
         name = str(name).strip().replace("-", "_")

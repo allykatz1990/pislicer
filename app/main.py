@@ -38,7 +38,7 @@ from fastapi.staticfiles import StaticFiles
 from . import addons, config, jobs, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -395,18 +395,22 @@ def _queue_tests(added: list) -> list:
 
 
 @app.get("/api/temperatures")
-def temperatures(machine: str = "", filament: str = "", spool: int | None = None):
-    """The nozzle and bed temperature the Slice page shows before you change them."""
-    name = jobs.filament_for(filament or None, spool, machine or None)
-    if not name:
-        return {"nozzle": None, "bed": None, "filament": None}
+def temperatures(machine: str = "", filament: str = "", spool: int | None = None, plate: str = ""):
+    """The plate, nozzle and bed temperature the Slice page shows before you change them."""
     try:
-        f = json.loads(profiles.path_for("filament", name).read_text())
         m = json.loads(profiles.path_for("machine", machine).read_text()) if machine else {}
     except ValueError as e:
         raise HTTPException(404, str(e))
+    bed_plate = profiles.plate_for(machine, m, plate or None)
+    name = jobs.filament_for(filament or None, spool, machine or None)
+    if not name:
+        return {"nozzle": None, "bed": None, "filament": None, "bed_type": bed_plate}
+    try:
+        f = json.loads(profiles.path_for("filament", name).read_text())
+    except ValueError as e:
+        raise HTTPException(404, str(e))
     sp = addons.get_spool(int(spool)) if spool else None
-    return {**profiles.temperatures(f, m), "filament": name,
+    return {**profiles.temperatures(f, m, bed_plate), "filament": name, "bed_type": bed_plate,
             # Spoolman's own suggested temperatures for the spool, shown as a hint.
             "spool_nozzle": (sp or {}).get("nozzle_temp"), "spool_bed": (sp or {}).get("bed_temp")}
 

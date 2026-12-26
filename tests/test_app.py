@@ -548,3 +548,31 @@ def test_spool_uses_the_filament_profile_for_the_printers_nozzle(monkeypatch):
     assert wait_job(r.json()["job"])["filament"] == "Acme PETG @VX S1 0.4 nozzle"
     t = client.get("/api/temperatures", params={"machine": "VX S1 0.4 nozzle", "spool": 13}).json()
     assert t["filament"] == "Acme PETG @VX S1 0.4 nozzle"
+
+
+def test_bed_plate_is_always_set_and_remembered_per_printer():
+    """Dec 25: a converted Kobra S1 profile named no plate, so Orca used the Cool Plate (35 C bed)."""
+    from app import profiles as _pr
+    path = _pr.path_for("filament", "VX Generic PETG")
+    f = json.loads(path.read_text())
+    f.update(textured_plate_temp=["75"], hot_plate_temp=["70"], cool_plate_temp=["35"])
+    path.write_text(json.dumps(f))
+    base = {"machine": "VX S1 0.4 nozzle", "filament": "VX Generic PETG"}
+    assert client.get("/api/temperatures", params=base).json()["bed_type"] == "Textured PEI Plate"
+
+    def slice_with(opts):
+        up = upload_cube()
+        r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                            "process": "0.20 @VX S1", "options": opts, **base})
+        job = wait_job(r.json()["job"])
+        assert job["status"] == "done", job
+        machine_file = last_args()[last_args().index("--load-settings") + 1].split(";")[0]
+        return job, json.loads(pathlib.Path(machine_file).read_text())
+
+    job, m = slice_with({})
+    assert job["plate"] == "Textured PEI Plate" and m["default_bed_type"] == "Textured PEI Plate"
+    job, m = slice_with({"bed_type": "High Temp Plate"})
+    assert m["default_bed_type"] == "High Temp Plate"
+    t = client.get("/api/temperatures", params=base).json()     # remembered for this printer
+    assert t["bed_type"] == "High Temp Plate" and t["bed"] == 70
+    assert client.get("/api/temperatures", params={**base, "plate": "Cool Plate"}).json()["bed"] == 35

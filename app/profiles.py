@@ -627,7 +627,35 @@ def note_reset(kind: str, name: str, keys: list) -> None:
 # OrcaSlicer keeps one bed temperature per plate type, plus a first-layer one.
 _PLATE_KEYS = {"Cool Plate": "cool_plate_temp", "Engineering Plate": "eng_plate_temp",
                "High Temp Plate": "hot_plate_temp", "Textured PEI Plate": "textured_plate_temp",
-               "Textured Cool Plate": "textured_cool_plate_temp", "SuperTack Plate": "supertack_plate_temp"}
+               "Textured Cool Plate": "textured_cool_plate_temp", "Supertack Plate": "supertack_plate_temp"}
+DEFAULT_PLATE = "Textured PEI Plate"      # the plate a Kobra S1 ships with
+
+
+def plate_for(machine_name: str, machine: dict, chosen: str | None = None) -> str:
+    """
+    The bed plate a slice uses: the one picked on the Slice page, else the last
+    one used with this printer, else the printer profile's default_bed_type,
+    else textured PEI. Never left to OrcaSlicer: with no plate named, its
+    command line falls back to the Cool Plate and its 35 C bed (Dec 25).
+    """
+    if chosen in _PLATE_KEYS:
+        return chosen
+    meta = load_library().get("machine", {}).get(machine_name) or {}
+    if meta.get("plate") in _PLATE_KEYS:
+        return meta["plate"]
+    d = str((machine or {}).get("default_bed_type") or "")
+    return d if d in _PLATE_KEYS else DEFAULT_PLATE
+
+
+def remember_plate(machine_name: str, plate: str) -> None:
+    if plate not in _PLATE_KEYS:
+        return
+    with _lock:
+        lib = load_library()
+        meta = lib.get("machine", {}).get(machine_name)
+        if meta is not None and meta.get("plate") != plate:
+            meta["plate"] = plate
+            save_library(lib)
 
 
 def _first_int(v):
@@ -639,13 +667,12 @@ def _first_int(v):
         return None
 
 
-def temperatures(filament: dict, machine: dict | None = None) -> dict:
+def temperatures(filament: dict, machine: dict | None = None, plate: str | None = None) -> dict:
     """
     A filament profile's nozzle and bed temperature (other layers), for the
-    Slice page to show. The bed value is for the printer's default plate type,
-    or the textured PEI plate (the Kobra S1's) when the printer doesn't say.
+    Slice page to show. The bed value is the one for the given plate.
     """
-    plate = (machine or {}).get("default_bed_type") or "Textured PEI Plate"
+    plate = plate if plate in _PLATE_KEYS else ((machine or {}).get("default_bed_type") or DEFAULT_PLATE)
     key = _PLATE_KEYS.get(plate, "textured_plate_temp")
     if key not in filament:
         key = next((k for k in ("textured_plate_temp", "hot_plate_temp") if k in filament),

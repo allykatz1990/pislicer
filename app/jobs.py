@@ -129,7 +129,9 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
         # Temperatures belong to the filament, not the print profile, so they
         # aren't remembered with the print profile's other options.
         profiles.remember_options(process, {k: v for k, v in clean_opts.items()
-                                            if k not in ("nozzle_temp", "bed_temp")})
+                                            if k not in ("nozzle_temp", "bed_temp", "bed_type")})
+        if clean_opts.get("bed_type"):
+            profiles.remember_plate(machine, clean_opts["bed_type"])   # the plate is per printer
     _queue.put(job_id)
     return job_id
 
@@ -191,6 +193,9 @@ def _process(job_id: str) -> None:
     jdir = _job_dir(job_id)
     p = job["paths"]
     auto_fixed = []
+    plate = profiles.plate_for(job["machine"], json.loads(pathlib.Path(p["machine"]).read_text()),
+                               job["options"].get("bed_type"))
+    _update(job_id, plate=plate)
     # Profiles converted from another slicer (Anycubic Slicer Next especially)
     # can hold a value OrcaSlicer refuses, e.g. retraction_distances_when_cut = 0
     # when Orca allows 10 to 18. Orca itself is the judge: when it names refused
@@ -209,10 +214,18 @@ def _process(job_id: str) -> None:
                                                temps["nozzle_temp"], temps["bed_temp"])
             filament = jdir / "filament_for_job.json"
             filament.write_text(json.dumps(data, indent=2))
+        # The bed plate goes into this job's copy of the printer profile as
+        # default_bed_type, which OrcaSlicer's command line reads to pick the
+        # plate (and so the bed temperature, and the Kobra S1's leveling
+        # temperature). Without it Orca uses the Cool Plate.
+        mdata = json.loads(pathlib.Path(p["machine"]).read_text())
+        mdata["default_bed_type"] = plate
+        machine_file = jdir / "machine_for_job.json"
+        machine_file.write_text(json.dumps(mdata, indent=2))
         try:
             result = slicer.slice_model(
                 model=jdir / job["model_file"], out_dir=jdir / "out",
-                machine=pathlib.Path(p["machine"]), process=pathlib.Path(p["process"]),
+                machine=machine_file, process=pathlib.Path(p["process"]),
                 filament=filament, copies=job["copies"],
                 extra_args=options.to_args(job["options"]))
             break
