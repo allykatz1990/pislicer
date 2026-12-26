@@ -38,7 +38,7 @@ from fastapi.staticfiles import StaticFiles
 from . import ace, addons, config, jobs, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -307,7 +307,38 @@ async def send(job_id: str, request: Request):
         raise HTTPException(400, str(e))
     except Exception:
         raise HTTPException(502, "The printer didn't answer. Is it on and on the network?")
-    return {"ok": True, "result": result}
+    out = {"ok": True, "result": result}
+    if body.get("start") and body.get("dry"):
+        # Dry while it prints: the print has started, so a dryer problem is
+        # reported next to it, never as a failed send.
+        try:
+            out["dry"] = _dry_during(jobs.read(job_id))
+        except Exception as e:      # noqa: BLE001
+            out["dry_error"] = str(e)
+    return out
+
+
+def _dry_during(job: dict) -> dict:
+    """
+    Start the ACE dryer for about as long as the print takes, at the preset for
+    the job's filament material, capped at the unit's limit. The first ACE unit
+    the printer reports is used (the Kobra S1 normally has one).
+    """
+    material = ""
+    try:
+        f = json.loads(profiles.path_for("filament", job["filament"]).read_text())
+        material = str((f.get("filament_type") or [""])[0] if isinstance(f.get("filament_type"), list)
+                       else f.get("filament_type") or "").upper()
+    except ValueError:
+        pass
+    temp = ace.PRESETS.get(material, (45, 240))[0]
+    seconds = ((job.get("stats") or {}).get("seconds")) or 4 * 3600
+    minutes = max(30, -(-int(seconds) // 1800) * 30)          # print time, rounded up to 30 min
+    boxes = ace.status()["boxes"]
+    if not boxes:
+        raise ace.AceError("The printer reported no ACE unit.")
+    b = boxes[0]
+    return {**ace.start_drying(b["id"], temp, minutes, b.get("model_id")), "material": material or None}
 
 
 @app.get("/api/ace")

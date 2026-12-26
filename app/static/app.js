@@ -398,6 +398,8 @@ function jobCard(job) {
        ${S.features.printer.ok ? `
          <label class="small"><input type="checkbox" data-level ${localStorage.getItem("ps_level") === "1" ? "checked" : ""}>
            Level the bed first (for Send and print)</label>
+         <label class="small"><input type="checkbox" data-dry ${localStorage.getItem("ps_dry") === "1" ? "checked" : ""}>
+           Dry the filament while it prints (ACE dryer, for the print's length)</label>
          <div class="row"><button class="btn" style="flex:1" data-act="send">Send to printer</button>
          <button class="btn" style="flex:1" data-act="print">Send and print</button></div>` : ""}`;
   const fixedNote = (job.auto_fixed || []).length
@@ -445,12 +447,19 @@ function wireJobCard(job, box) {
       if (act === "print") {
         // The leveling box is remembered on this phone for next time.
         const level = !!(box.querySelector("[data-level]") || {}).checked;
+        const dry = !!(box.querySelector("[data-dry]") || {}).checked;
         localStorage.setItem("ps_level", level ? "1" : "0");
-        if (!confirm(`Send this to the printer and start printing now${level ? ", leveling the bed first" : ", without leveling"}?`)) return;
+        localStorage.setItem("ps_dry", dry ? "1" : "0");
+        const extras = [level ? "leveling the bed first" : "without leveling", dry ? "drying the filament as it prints" : ""]
+          .filter(Boolean).join(", ");
+        if (!confirm(`Send this to the printer and start printing now, ${extras}?`)) return;
         b.disabled = true;
         try {
-          await api(`/jobs/${job.id}/send`, { json: { start: true, level } });
-          toast(level ? "Sent. The printer levels the bed, then prints." : "Sent. The print is starting.");
+          const r = await api(`/jobs/${job.id}/send`, { json: { start: true, level, dry } });
+          let msg = level ? "Sent. The printer levels the bed, then prints." : "Sent. The print is starting.";
+          if (r.dry) msg += ` The ACE is drying at ${r.dry.temp}°C for ${Math.floor(r.dry.minutes / 60)}h ${r.dry.minutes % 60}m.`;
+          if (r.dry_error) toast(`${msg} The dryer didn't start: ${r.dry_error}`, true);
+          else toast(msg);
         } finally { b.disabled = false; }
       }
     } catch (e) { if (e.name !== "AbortError") toast(e.message, true); }

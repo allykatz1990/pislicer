@@ -673,3 +673,25 @@ def test_ace_drying_commands_and_limits(monkeypatch):
     monkeypatch.setattr(ace, "_exchange", lambda *a: {"type": "multiColorBox", "code": 11505})
     with pytest.raises(ace.AceError, match="11505"):
         ace.start_drying(0, 55, 60)
+
+
+def test_send_and_print_can_dry_for_the_prints_length(monkeypatch):
+    from app import ace, addons
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                        "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+                                        "filament": "VX Generic PETG"})
+    job = wait_job(r.json()["job"])                       # fake slicer: 1h 2m 3s
+    monkeypatch.setattr(addons, "send_to_printer", lambda *a, **k: {})
+    monkeypatch.setattr(ace, "status", lambda: {"boxes": [{"id": 0, "model_id": 40002}], "presets": ace.PRESETS})
+    started = {}
+    monkeypatch.setattr(ace, "start_drying", lambda box, temp, minutes, model_id=None:
+                        started.update(box=box, temp=temp, minutes=minutes) or {"box": box, "temp": temp, "minutes": minutes})
+    out = client.post(f"/api/jobs/{job['id']}/send", json={"start": True, "dry": True}).json()
+    assert started == {"box": 0, "temp": 65, "minutes": 90}   # PETG preset, 1h02 rounded up to 1h30
+    assert out["dry"]["material"] == "PETG"
+    # A dryer problem doesn't turn a started print into an error.
+    def boom(): raise ace.AceError("LAN Mode is off")
+    monkeypatch.setattr(ace, "status", boom)
+    out = client.post(f"/api/jobs/{job['id']}/send", json={"start": True, "dry": True}).json()
+    assert out["ok"] is True and "LAN Mode" in out["dry_error"]
