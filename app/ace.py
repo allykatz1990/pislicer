@@ -226,6 +226,13 @@ def status() -> dict:
             "drying": bool(d.get("status")), "target_temp": d.get("target_temp"),
             "duration": d.get("duration"), "remain_time": d.get("remain_time"),
             "materials": sorted({s.get("type") for s in b.get("slots") or [] if s.get("type")}),
+            # Each slot: 0-based index, material, colour, and whether a spool is in it
+            # (edit_status 2 = empty slot, per the protocol notes).
+            "slots": [{"index": s.get("index", i), "type": s.get("type") or "",
+                       "color": "".join(f"{int(c):02X}" for c in (s.get("color") or [128, 128, 128])[:3]),
+                       "empty": s.get("edit_status") == 2,
+                       "loaded": s.get("status") == 5 or b.get("loaded_slot") == s.get("index", i)}
+                      for i, s in enumerate(b.get("slots") or [])],
         })
     return {"boxes": boxes, "presets": PRESETS}
 
@@ -234,7 +241,8 @@ def _check(reply: dict) -> None:
     code = reply.get("code")
     if code not in (None, 200) or reply.get("state") == "failed":
         hint = " The temperature may be above what this ACE allows." if code == 11505 else ""
-        raise AceError(f"The printer refused it (code {code}).{hint}")
+        msg = f"{reply.get('msg')}, " if reply.get("msg") and reply.get("msg") != "done" else ""
+        raise AceError(f"The printer refused it ({msg}code {code}).{hint}")
 
 
 def start_drying(box: int, temp: int, minutes: int, model_id=None) -> dict:
@@ -253,3 +261,33 @@ def stop_drying(box: int) -> dict:
         "drying_status": {"status": 0, "target_temp": 0, "duration": 0, "remain_time": None}}]})
     _check(reply)
     return {"box": int(box), "stopped": True}
+
+
+def _rgb(hex6: str) -> list:
+    h = (hex6 or "808080").lstrip("#")[:6].ljust(6, "0")
+    return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+
+
+def start_print(url: str, md5: str, size: int, filename: str, slot: dict, paint_color: str,
+                level: bool) -> dict:
+    """
+    Start a print through LAN Mode, feeding it from one ACE slot. The printer
+    downloads the file from `url` itself (plain HTTP on your network), then
+    prints it, leveling first if `level`. This is the message the protocol
+    notes confirm on a Kobra S1 (section 7.3, "Printing a file the printer
+    does not have yet"); the printer refuses a start with no ams_settings.
+    slot: {"index": 0-based slot, "type": material, "color": "RRGGBB"}.
+    """
+    task = {"ai_detect": 0, "camera_timelapse": 0}
+    if level:
+        task["auto_leveling"] = 1                  # confirmed on a Kobra S1 (protocol notes 7.3)
+    data = {"taskid": "-1", "url": url, "md5": md5, "filesize": int(size), "filename": filename,
+            "filepath": "/", "filetype": 0, "project_type": 1, "file_key": "", "file_name": "",
+            "task_settings": task,
+            "ams_settings": {"use_ams": True, "ams_box_mapping": [{
+                "paint_index": 0, "ams_index": int(slot["index"]),
+                "paint_color": _rgb(paint_color or slot.get("color")), "ams_color": _rgb(slot.get("color")),
+                "material_type": slot.get("type") or "PLA"}]}}
+    reply = _request("print", "start", data)
+    _check(reply)
+    return {"state": reply.get("state"), "slot": int(slot["index"]), "level": level}

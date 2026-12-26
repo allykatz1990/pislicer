@@ -26,9 +26,11 @@ import contextlib
 import hashlib
 import hmac
 import json
+import os
 import pathlib
 import re
 import shutil
+import time
 import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -38,7 +40,7 @@ from fastapi.staticfiles import StaticFiles
 from . import ace, addons, config, jobs, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -71,7 +73,10 @@ def _token(password: str) -> str:
 @app.middleware("http")
 async def _auth(request: Request, call_next):
     password = config.get("app_password")
-    open_paths = ("/login", "/static/", "/manifest.webmanifest", "/sw.js", "/api/health")
+    # /api/printfile/ is how the printer itself downloads a print (LAN Mode
+    # start); it has no password, so each link is a one-time random token.
+    open_paths = ("/login", "/static/", "/manifest.webmanifest", "/sw.js", "/api/health",
+                  "/api/printfile/")
     if not password or request.url.path.startswith(open_paths):
         return await call_next(request)
     if hmac.compare_digest(request.cookies.get("ps_auth", ""), _token(password)):
@@ -298,24 +303,77 @@ def download(job_id: str):
 @app.post("/api/jobs/{job_id}/send")
 async def send(job_id: str, request: Request):
     body = await request.json() if request.headers.get("content-length") not in (None, "0") else {}
+    lan = None
     try:
         path = jobs.gcode_path(job_id)
         level = body.get("level")
-        result = addons.send_to_printer(path, start=bool(body.get("start")),
-                                        level=None if level is None else bool(level))
+        if body.get("start") and body.get("slot") is not None:
+            # Send and print with an ACE slot chosen: start it through the
+            # printer's LAN Mode, which takes the slot (and leveling) directly.
+            # In a worker thread: while this waits for the printer's answer,
+            # the printer is downloading the file from this same app.
+            from starlette.concurrency import run_in_threadpool
+            result = await run_in_threadpool(_lan_print, job_id, path, body["slot"], bool(level))
+            lan = {"lan": True}
+        else:
+            result = addons.send_to_printer(path, start=bool(body.get("start")),
+                                            level=None if level is None else bool(level))
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception:
         raise HTTPException(502, "The printer didn't answer. Is it on and on the network?")
     out = {"ok": True, "result": result}
+    out.update(lan or {})
     if body.get("start") and body.get("dry"):
         # Dry while it prints: the print has started, so a dryer problem is
         # reported next to it, never as a failed send.
         try:
-            out["dry"] = _dry_during(jobs.read(job_id))
+            from starlette.concurrency import run_in_threadpool
+            out["dry"] = await run_in_threadpool(_dry_during, jobs.read(job_id))
         except Exception as e:      # noqa: BLE001
             out["dry_error"] = str(e)
     return out
+
+
+# One-time download links for the printer (token -> (file, expiry)).
+_print_links: dict = {}
+
+
+def _pi_address(printer_host: str) -> str:
+    """This Pi's own address on the network the printer is on."""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect((printer_host, 9))          # no packet is sent; picks the route
+        return sock.getsockname()[0]
+
+
+def _lan_print(job_id: str, path: pathlib.Path, slot: dict, level: bool) -> dict:
+    """Have the printer download this G-code from the Pi and print it from `slot`."""
+    import hashlib as _h
+    import secrets
+    from urllib.parse import urlparse
+    host = urlparse(config.get("moonraker_url")).hostname
+    if not host:
+        raise ValueError("No printer address is set (Settings)")
+    if not isinstance(slot, dict) or "index" not in slot:
+        raise ValueError("Pick an ACE slot")
+    md5 = _h.md5(path.read_bytes()).hexdigest()
+    token = secrets.token_urlsafe(16)
+    _print_links[token] = (path, time.time() + 30 * 60)
+    port = int(os.environ.get("PORT", "8090"))
+    url = f"http://{_pi_address(host)}:{port}/api/printfile/{token}/{path.name}"
+    job = jobs.read(job_id)
+    colour = ((job.get("spool") or {}).get("color")) or ""
+    return ace.start_print(url, md5, path.stat().st_size, path.name, slot, colour, level)
+
+
+@app.get("/api/printfile/{token}/{name}")
+def printfile(token: str, name: str):
+    """The printer fetches a print here (one link per print, valid 30 minutes)."""
+    item = _print_links.get(token)
+    if not item or item[1] < time.time() or item[0].name != name:
+        raise HTTPException(404, "Link expired")
+    return FileResponse(item[0], media_type="application/octet-stream", filename=name)
 
 
 def _dry_during(job: dict) -> dict:

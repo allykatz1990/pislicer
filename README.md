@@ -164,6 +164,15 @@ enter another SSH password in Settings. If the setting can't be changed,
 nothing is sent. The setting stays as last set, which also applies to prints
 started from Mainsail or Fluidd.
 
+## Choosing the ACE slot (Anycubic LAN Mode)
+
+On a printer in LAN Mode, the job card lists the ACE's loaded slots and picks
+the one holding the print's material (or the slot SpoolTag says your spool is
+in). *Send and print* then starts the print through LAN Mode: the printer
+downloads the G-code from the Pi over a one-time link and feeds it from that
+slot, leveling first if the box is ticked. Without LAN Mode, *Send and print*
+falls back to Moonraker and prints with whatever is loaded.
+
 ## ACE dryer (Anycubic LAN Mode)
 
 The Jobs tab has an **ACE dryer** card: each ACE unit's temperature, and Start

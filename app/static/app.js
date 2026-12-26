@@ -396,6 +396,7 @@ function jobCard(job) {
     : `<a class="btn primary big" style="display:block;text-align:center;text-decoration:none" href="/api/jobs/${job.id}/download" download="${esc(job.gcode)}">Download G-code</a>
        ${canShare ? `<button class="btn big" data-act="share">Save to…</button>` : ""}
        ${S.features.printer.ok ? `
+         <div data-slots class="small muted">Reading the ACE slots…</div>
          <label class="small"><input type="checkbox" data-level ${localStorage.getItem("ps_level") === "1" ? "checked" : ""}>
            Level the bed first (for Send and print)</label>
          <label class="small"><input type="checkbox" data-dry ${localStorage.getItem("ps_dry") === "1" ? "checked" : ""}>
@@ -423,7 +424,41 @@ function jobCard(job) {
     </div>`;
 }
 
+// ACE slot picker for Send and print. The print is fed from the chosen slot
+// (the printer's LAN Mode start takes it). It starts on the spool you picked if
+// SpoolTag knows its slot, else the first slot holding the print's material.
+async function loadSlots(job, box) {
+  const el = box.querySelector("[data-slots]");
+  if (!el) return;
+  let r;
+  try { r = await api("/ace"); } catch (e) { r = { ok: false, error: e.message }; }
+  const slots = [];
+  (r.boxes || []).forEach((b) => (b.slots || []).forEach((sl) => { if (!sl.empty) slots.push({ ...sl, box: b.id }); }));
+  if (!r.ok || !slots.length) {
+    el.textContent = r.ok ? "The ACE reports no loaded slots, so Send and print uses whatever is in the printer."
+                          : `Couldn't read the ACE (${r.error}), so Send and print uses whatever is in the printer.`;
+    return;
+  }
+  const want = ((S.profiles.filament.find((f) => f.name === job.filament) || {}).material || "").toUpperCase();
+  const fromSpool = job.spool && job.spool.ace_slot ? slots.find((sl) => sl.index === job.spool.ace_slot - 1) : null;
+  const pick = fromSpool || slots.find((sl) => (sl.type || "").toUpperCase() === want) || slots[0];
+  el.className = "";
+  el.innerHTML = `<label class="small">Feed from ACE slot
+    <select data-slot>${slots.map((sl) => `<option value="${sl.index}" data-type="${esc(sl.type)}" data-color="${esc(sl.color)}"
+      ${sl === pick ? "selected" : ""}>Slot ${sl.index + 1}: ${esc(sl.type || "unknown")} (#${esc(sl.color)})${sl.loaded ? ", loaded now" : ""}</option>`).join("")}
+    </select></label>
+    ${want && (pick.type || "").toUpperCase() !== want ? `<div class="warn small">This print was sliced for ${esc(want)}, and no slot holds ${esc(want)}.</div>` : ""}`;
+}
+
+function chosenSlot(box) {
+  const sel = box.querySelector("[data-slot]");
+  if (!sel) return null;
+  const o = sel.selectedOptions[0];
+  return { index: +o.value, type: o.dataset.type, color: o.dataset.color };
+}
+
 function wireJobCard(job, box) {
+  if (job.status === "done" && S.features.printer.ok) loadSlots(job, box);
   box.querySelectorAll("[data-act]").forEach((b) => b.onclick = async () => {
     const act = b.dataset.act;
     try {
@@ -455,8 +490,10 @@ function wireJobCard(job, box) {
         if (!confirm(`Send this to the printer and start printing now, ${extras}?`)) return;
         b.disabled = true;
         try {
-          const r = await api(`/jobs/${job.id}/send`, { json: { start: true, level, dry } });
-          let msg = level ? "Sent. The printer levels the bed, then prints." : "Sent. The print is starting.";
+          const slot = chosenSlot(box);
+          const r = await api(`/jobs/${job.id}/send`, { json: { start: true, level, dry, slot } });
+          let msg = level ? "Sent. The printer levels the bed, then prints" : "Sent. The print is starting";
+          msg += r.lan && slot ? ` from ACE slot ${slot.index + 1}.` : ".";
           if (r.dry) msg += ` The ACE is drying at ${r.dry.temp}°C for ${Math.floor(r.dry.minutes / 60)}h ${r.dry.minutes % 60}m.`;
           if (r.dry_error) toast(`${msg} The dryer didn't start: ${r.dry_error}`, true);
           else toast(msg);

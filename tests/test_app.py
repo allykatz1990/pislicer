@@ -695,3 +695,36 @@ def test_send_and_print_can_dry_for_the_prints_length(monkeypatch):
     monkeypatch.setattr(ace, "status", boom)
     out = client.post(f"/api/jobs/{job['id']}/send", json={"start": True, "dry": True}).json()
     assert out["ok"] is True and "LAN Mode" in out["dry_error"]
+
+
+def test_send_and_print_with_ace_slot_uses_lan_mode(monkeypatch):
+    """The printer downloads the file from the Pi and prints it from the chosen ACE slot."""
+    from app import ace, addons, config as _cfg, main
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                        "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+                                        "filament": "VX Generic PETG"})
+    job = wait_job(r.json()["job"])
+    real_get = _cfg.get
+    monkeypatch.setattr(_cfg, "get", lambda k: "http://192.168.2.50:7125" if k == "moonraker_url" else real_get(k))
+    monkeypatch.setattr(main, "_pi_address", lambda host: "192.168.2.10")
+    monkeypatch.setattr(addons, "send_to_printer", lambda *a, **k: pytest.fail("used Moonraker"))
+    sent = {}
+    def fake_request(kind, action, data):
+        sent.update(kind=kind, action=action, data=data)
+        # The printer fetches the file from the link it was given.
+        path = data["url"].split("192.168.2.10:8090", 1)[1]
+        got = client.get(path)
+        sent["fetched"] = got.status_code, len(got.content)
+        return {"type": "print", "state": "downloading", "code": 200}
+    monkeypatch.setattr(ace, "_request", fake_request)
+    out = client.post(f"/api/jobs/{job['id']}/send", json={
+        "start": True, "level": True, "slot": {"index": 2, "type": "PETG", "color": "FF0000"}}).json()
+    assert out["ok"] and out["lan"]
+    d = sent["data"]
+    assert (sent["kind"], sent["action"]) == ("print", "start")
+    assert d["task_settings"]["auto_leveling"] == 1 and d["filetype"] == 0
+    assert d["ams_settings"]["ams_box_mapping"][0] == {"paint_index": 0, "ams_index": 2, "paint_color": [255, 0, 0],
+                                                       "ams_color": [255, 0, 0], "material_type": "PETG"}
+    assert sent["fetched"] == (200, d["filesize"])
+    assert client.get(d["url"].split("192.168.2.10:8090", 1)[1] + "x").status_code == 404
