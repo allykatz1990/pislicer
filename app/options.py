@@ -46,6 +46,14 @@ def clean(opts: dict) -> dict:
     brim_mm = _num(opts.get("brim_mm"))
     if brim_mm:
         o["brim_mm"] = max(1.0, min(30.0, brim_mm))
+    # Temperatures: written into this job's copy of the filament profile (see
+    # jobs._job_filament), so they apply whatever bed plate type is selected.
+    nozzle = _num(opts.get("nozzle_temp"), int)
+    if nozzle:
+        o["nozzle_temp"] = max(150, min(350, nozzle))
+    bed = _num(opts.get("bed_temp"), int)
+    if bed is not None:
+        o["bed_temp"] = max(0, min(130, bed))
     free = {}
     for name, value in (opts.get("free_form") or {}).items():
         name = str(name).strip().replace("-", "_")

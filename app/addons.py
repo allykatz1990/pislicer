@@ -86,6 +86,8 @@ def list_spools() -> list:
             # Spool price spread over its filament weight = cost per gram.
             "cost_per_g": (price / weight) if price and weight else None,
             "ace_slot": loaded.get(s["id"]),           # 1-based slot, if loaded
+            "nozzle_temp": f.get("settings_extruder_temp"),   # Spoolman's own fields, if filled in
+            "bed_temp": f.get("settings_bed_temp"),
         })
     # Loaded spools first (by slot), then the rest by material and name.
     out.sort(key=lambda x: (x["ace_slot"] is None, x["ace_slot"] or 0,

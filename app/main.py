@@ -45,6 +45,14 @@ async def _lifespan(_app):
     """On startup: make the data folders and start the slice worker."""
     config.ensure_dirs()
     jobs.start()
+    # Profiles stored by older versions may carry fixable problems (a "from"
+    # field OrcaSlicer refuses, or settings it refuses, which test slices now
+    # fix by themselves). Test every profile whose last test failed again.
+    try:
+        profiles.repair_stored()
+        _queue_tests(profiles.failed_tests())
+    except Exception as e:      # noqa: BLE001 - never stop the app from starting
+        print(f"startup retest skipped: {e}")
     yield
 
 
@@ -283,6 +291,15 @@ def fix(job_id: str):
         raise HTTPException(400, str(e))
 
 
+@app.get("/api/jobs/{job_id}/preview.png")
+def job_preview(job_id: str):
+    """The plate picture for the job card (the printer gets the same drawing inside the G-code)."""
+    try:
+        return FileResponse(jobs.preview_path(job_id), media_type="image/png")
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
 @app.get("/api/jobs/{job_id}/log")
 def job_log(job_id: str):
     from fastapi.responses import PlainTextResponse
@@ -346,10 +363,39 @@ def _queue_tests(added: list) -> list:
         try:
             job = jobs.create(cube, "test cube.stl", 1, machine, process, filament, None, {},
                               test_for=item)
+            profiles.mark_tested(kind, name, None, "Testing…", job)   # shows "testing" meanwhile
             out.append({**item, "job": job})
         except ValueError as e:
             out.append({**item, "job": None, "note": str(e)})
     return out
+
+
+@app.get("/api/temperatures")
+def temperatures(machine: str = "", filament: str = "", spool: int | None = None):
+    """The nozzle and bed temperature the Slice page shows before you change them."""
+    name = jobs.filament_for(filament or None, spool)
+    if not name:
+        return {"nozzle": None, "bed": None, "filament": None}
+    try:
+        f = json.loads(profiles.path_for("filament", name).read_text())
+        m = json.loads(profiles.path_for("machine", machine).read_text()) if machine else {}
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    sp = addons.get_spool(int(spool)) if spool else None
+    return {**profiles.temperatures(f, m), "filament": name,
+            # Spoolman's own suggested temperatures for the spool, shown as a hint.
+            "spool_nozzle": (sp or {}).get("nozzle_temp"), "spool_bed": (sp or {}).get("bed_temp")}
+
+
+@app.post("/api/profiles/retest")
+async def retest_profiles(request: Request):
+    """Test a profile again ({kind, name}), or every failed one ({} or {"failed": true})."""
+    body = await request.json()
+    if body.get("kind") and body.get("name"):
+        items = [{"kind": body["kind"], "name": body["name"]}]
+    else:
+        items = profiles.failed_tests()
+    return {"tests": _queue_tests(items)}
 
 
 @app.post("/api/profiles/inspect")

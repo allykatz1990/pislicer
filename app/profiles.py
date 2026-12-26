@@ -333,6 +333,7 @@ def _add_one(data: dict, inner: str, index: dict, lib: dict, replace: bool, repo
         if k in full:
             full[k] = [] if isinstance(full[k], list) else ""
     full["type"] = kind
+    _fix_from(full)
     dest = config.PROFILES_DIR / kind / _safe_filename(name)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not replace:
@@ -481,6 +482,49 @@ def _first(v):
     return v
 
 
+# OrcaSlicer's command line refuses a profile file unless its "from" field is
+# exactly "system", "User" or "user" (OrcaSlicer.cpp, load_config_file:
+# "file ...'s from ... unsupported", exit -5). Base presets exported from
+# Anycubic Slicer Next can have it empty. Stored profiles are complete
+# (flattened), so "User" is always right for them.
+_ORCA_FROM = ("system", "User", "user")
+
+
+def _fix_from(data: dict) -> bool:
+    if data.get("from") in _ORCA_FROM:
+        return False
+    data["from"] = "User"
+    return True
+
+
+def repair_stored() -> list:
+    """
+    Run at startup: fix the "from" field in profiles stored by older versions.
+    Returns the names that changed, so their failed tests can be run again.
+    """
+    changed = []
+    lib = load_library()
+    for kind in KINDS:
+        for name, meta in lib.get(kind, {}).items():
+            path = config.PROFILES_DIR / kind / meta.get("file", _safe_filename(name))
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if _fix_from(data):
+                path.write_text(json.dumps(data, indent=2))
+                changed.append({"kind": kind, "name": name})
+    return changed
+
+
+def failed_tests() -> list:
+    """Profiles whose last test slice failed (or never finished), as [{kind, name}]."""
+    lib = load_library()
+    return [{"kind": kind, "name": name} for kind in KINDS
+            for name, meta in lib.get(kind, {}).items()
+            if meta.get("tested") and meta["tested"].get("ok") is not True]
+
+
 def path_for(kind: str, name: str) -> pathlib.Path:
     """The stored JSON for a library preset, or ValueError if it's gone."""
     lib = load_library()
@@ -538,6 +582,8 @@ def mark_tested(kind: str, name: str, ok: bool, message: str = "", job_id: str =
     with _lock:
         lib = load_library()
         meta = lib.get(kind, {}).get(name)
+        if ok is None and ((meta or {}).get("tested") or {}).get("job") == job_id:
+            return              # that test already finished; don't put "testing" back
         if meta is not None:
             meta["tested"] = {"ok": ok, "message": message[:300], "job": job_id,
                               "rejected": [r["key"] for r in (rejected or [])],
@@ -553,6 +599,61 @@ def note_reset(kind: str, name: str, keys: list) -> None:
         if meta is not None:
             meta["reset_to_default"] = sorted(set(meta.get("reset_to_default", [])) | set(keys))
             save_library(lib)
+
+
+# OrcaSlicer keeps one bed temperature per plate type, plus a first-layer one.
+_PLATE_KEYS = {"Cool Plate": "cool_plate_temp", "Engineering Plate": "eng_plate_temp",
+               "High Temp Plate": "hot_plate_temp", "Textured PEI Plate": "textured_plate_temp",
+               "Textured Cool Plate": "textured_cool_plate_temp", "SuperTack Plate": "supertack_plate_temp"}
+
+
+def _first_int(v):
+    if isinstance(v, list):
+        v = v[0] if v else None
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def temperatures(filament: dict, machine: dict | None = None) -> dict:
+    """
+    A filament profile's nozzle and bed temperature (other layers), for the
+    Slice page to show. The bed value is for the printer's default plate type,
+    or the textured PEI plate (the Kobra S1's) when the printer doesn't say.
+    """
+    plate = (machine or {}).get("default_bed_type") or "Textured PEI Plate"
+    key = _PLATE_KEYS.get(plate, "textured_plate_temp")
+    if key not in filament:
+        key = next((k for k in ("textured_plate_temp", "hot_plate_temp") if k in filament),
+                   next((k for k in filament if k.endswith("_plate_temp")), key))
+    return {"nozzle": _first_int(filament.get("nozzle_temperature")),
+            "bed": _first_int(filament.get(key)), "plate": key}
+
+
+def apply_temperatures(data: dict, nozzle=None, bed=None) -> dict:
+    """
+    Set a filament profile's temperatures. The first layer keeps the profile's
+    own difference (a profile with 220 and 225 on the first layer, set to 230,
+    becomes 230 and 235). The bed value goes on every plate type, so it applies
+    whichever plate the printer profile picks.
+    """
+    def shift(key, first_key, value):
+        old = _first_int(data.get(key))
+        first = _first_int(data.get(first_key))
+        n = len(data[key]) if isinstance(data.get(key), list) else 1
+        data[key] = [str(value)] * n
+        if first is not None and old is not None:
+            data[first_key] = [str(value + first - old)] * n
+        elif first_key in data:
+            data[first_key] = [str(value)] * n
+    if nozzle:
+        shift("nozzle_temperature", "nozzle_temperature_initial_layer", int(nozzle))
+    if bed is not None:
+        keys = [k for k in data if k.endswith("_plate_temp")] or ["textured_plate_temp", "hot_plate_temp"]
+        for k in keys:
+            shift(k, k + "_initial_layer", int(bed))
+    return data
 
 
 def remember_options(process_name: str, options: dict) -> None:

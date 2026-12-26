@@ -186,7 +186,10 @@ function renderSlice() {
         ${num("walls", "Walls", "1", "profile")}
         ${tri("brim", "Brim")}
         ${num("brim_mm", "Brim width (mm)", "0.5", "5")}
+        <label>Nozzle (°C)<input type="number" inputmode="numeric" step="1" id="t_nozzle" data-opt="nozzle_temp"></label>
+        <label>Bed (°C)<input type="number" inputmode="numeric" step="1" id="t_bed" data-opt="bed_temp"></label>
       </div>
+      <div class="muted small" id="tempNote">Loading the filament's temperatures…</div>
       <details>
         <summary>Advanced</summary>
         <label><input type="checkbox" data-opt="repair" ${o.repair ? "checked" : ""}> Repair the mesh</label>
@@ -224,16 +227,44 @@ function renderSlice() {
     S.process = b.dataset.name; await loadRemembered(); renderSlice();
   });
   el.querySelectorAll("#spools .chip").forEach((b) => b.onclick = () => {
-    S.spoolId = b.dataset.id ? +b.dataset.id : null; renderSlice();
+    S.spoolId = b.dataset.id ? +b.dataset.id : null; S.tempEdit = {}; renderSlice();
   });
-  el.querySelectorAll("#filaments .chip").forEach((b) => b.onclick = () => { S.filament = b.dataset.name; renderSlice(); });
+  el.querySelectorAll("#filaments .chip").forEach((b) => b.onclick = () => {
+    S.filament = b.dataset.name; S.tempEdit = {}; renderSlice();
+  });
   $("#resetOpts").onclick = async (e) => {
     e.preventDefault();
+    S.tempEdit = {};
     await api("/profiles/forget-options", { json: { name: S.process } });
     S.opts = {}; renderSlice(); toast("Options reset to the profile");
   };
   $("#addFree").onclick = (e) => { e.preventDefault(); $("#free").insertAdjacentHTML("beforeend", freeRow("", "")); };
   $("#go").onclick = startSlice;
+  ["nozzle", "bed"].forEach((k) => { $("#t_" + k).oninput = (e) => { S.tempEdit[k] = e.target.value; }; });
+  loadTemps();
+}
+
+// Temperatures: the boxes start with the filament profile's own values, so you
+// see what will be used. Only a changed value is sent as an override, and a
+// different filament or spool starts again from that filament's values.
+S.tempEdit = {};
+async function loadTemps() {
+  const q = new URLSearchParams({ machine: S.machine || "" });
+  if (S.spoolId != null) q.set("spool", S.spoolId); else if (S.filament) q.set("filament", S.filament);
+  let t = {};
+  try { t = await api("/temperatures?" + q); } catch { t = {}; }
+  for (const k of ["nozzle", "bed"]) {
+    const inp = $("#t_" + k);
+    if (!inp) return;                       // the page moved on meanwhile
+    inp.dataset.profile = t[k] ?? "";
+    inp.value = S.tempEdit[k] ?? t[k] ?? "";
+    inp.placeholder = t[k] == null ? "profile" : "";
+  }
+  const hint = t.spool_nozzle || t.spool_bed
+    ? ` Spoolman suggests ${t.spool_nozzle ?? "–"}° nozzle and ${t.spool_bed ?? "–"}° bed for this spool.` : "";
+  $("#tempNote").textContent = t.filament
+    ? `Temperatures from the "${t.filament}" profile. If you change one, the first layer keeps the profile's difference.${hint}`
+    : "Pick a filament to see its temperatures.";
 }
 
 function freeRow(k, v) {
@@ -248,6 +279,8 @@ function readOptions() {
     const key = inp.dataset.opt;
     if (inp.type === "checkbox") { if (inp.checked) o[key] = true; return; }
     if (inp.dataset.kind === "tri") { if (inp.value !== "") o[key] = inp.value === "1"; return; }
+    // A temperature box still showing the profile's own value isn't an override.
+    if (inp.dataset.profile !== undefined && inp.value !== "" && Number(inp.value) === Number(inp.dataset.profile)) return;
     if (inp.value !== "") o[key] = Number(inp.value);
   });
   const free = {};
@@ -329,15 +362,24 @@ function jobCard(job) {
        ${canShare ? `<button class="btn big" data-act="share">Save to…</button>` : ""}
        ${S.features.printer.ok ? `<div class="row"><button class="btn" style="flex:1" data-act="send">Send to printer</button>
          <button class="btn" style="flex:1" data-act="print">Send and print</button></div>` : ""}`;
+  const fixedNote = (job.auto_fixed || []).length
+    ? `<p class="muted small">OrcaSlicer refused ${esc([...new Set(job.auto_fixed.map((f) => f.key))].join(", "))} from your profile,
+         so it now uses OrcaSlicer's default for ${job.auto_fixed.length === 1 ? "it" : "them"}.</p>` : "";
+  // The plate picture (the same drawing the printer's screen shows), and the
+  // 3D layer viewer, which runs on the phone (viewer.js).
+  const pic = job.preview
+    ? `<img class="plate" src="/api/jobs/${job.id}/preview.png" alt="Picture of the sliced plate">` : "";
   return `<div class="card">
       <b class="okc">Sliced</b> <span class="muted small">${esc(job.gcode || "")}</span>
+      ${pic}
+      <button class="btn big" data-act="view">3D preview, layer by layer</button>
       <div class="stats">
         <div class="stat"><b>${esc(st.time || "–")}</b><span>print time</span></div>
         <div class="stat"><b>${fmtG(st.grams)}</b><span>filament</span></div>
         <div class="stat"><b>${st.objects ?? job.copies}</b><span>on the plate</span></div>
         <div class="stat"><b>${fmtMoney(job.cost)}</b><span>cost</span></div>
       </div>
-      ${fitNote}${spoolNote}${warnBox}${actions}
+      ${fixedNote}${fitNote}${spoolNote}${warnBox}${actions}
     </div>`;
 }
 
@@ -345,6 +387,9 @@ function wireJobCard(job, box) {
   box.querySelectorAll("[data-act]").forEach((b) => b.onclick = async () => {
     const act = b.dataset.act;
     try {
+      if (act === "view") {
+        GcodeViewer.open({ url: `/api/jobs/${job.id}/download`, title: job.model_name, bed: job.bed });
+      }
       if (act === "release") { await api(`/jobs/${job.id}/release`, { json: {} }); watchJob(job.id, box); }
       if (act === "fix") {
         const r = await api(`/jobs/${job.id}/fix`, { json: {} });
@@ -397,12 +442,16 @@ async function renderProfiles() {
       <div class="item">
         <div class="row between">
           <b>${esc(p.label)}${P.defaults[kind] === p.name ? ' <span class="pill">default</span>' : ""}</b>
-          <span class="small">${p.tested ? (p.tested.ok ? '<span class="okc">tested</span>' : '<span class="err">test failed</span>') : ""}</span>
+          <span class="small">${p.tested ? (p.tested.ok ? '<span class="okc">tested</span>'
+            : p.tested.ok === null ? '<span class="muted">testing…</span>' : '<span class="err">test failed</span>') : ""}</span>
         </div>
         ${p.note ? `<div class="muted small">${esc(p.note)}</div>` : ""}
-        ${p.tested && !p.tested.ok ? `<div class="err small">${esc(p.tested.message)}</div>` : ""}
-        ${p.tested && !p.tested.ok && (p.tested.rejected || []).length && p.tested.job ? `
-          <button class="btn sm" data-fixjob="${esc(p.tested.job)}">Use OrcaSlicer's default for ${esc(p.tested.rejected.join(", "))}</button>` : ""}
+        ${p.tested && p.tested.ok === false ? `<div class="err small">${esc(p.tested.message)}</div>
+          <div class="row" style="margin-top:6px">
+          ${(p.tested.rejected || []).length && p.tested.job ? `
+            <button class="btn sm" data-fixjob="${esc(p.tested.job)}">Use OrcaSlicer's default for ${esc(p.tested.rejected.join(", "))}</button>` : ""}
+            <button class="btn sm" data-retest="${kind}" data-n="${esc(p.name)}">Test again</button>
+            ${p.tested.job ? `<a class="small" href="/api/jobs/${esc(p.tested.job)}/log" target="_blank">Slicer log</a>` : ""}</div>` : ""}
         ${(p.reset_to_default || []).length ? `<div class="muted small">Using OrcaSlicer's default for: ${esc(p.reset_to_default.join(", "))}</div>` : ""}
         <div class="row" style="margin-top:8px">
           <button class="btn sm" data-a="rename" data-k="${kind}" data-n="${esc(p.name)}">Rename</button>
@@ -484,6 +533,14 @@ async function renderProfiles() {
       const r = await api(`/jobs/${b.dataset.fixjob}/fix`, { json: {} });
       toast(`Reset ${r.fixed.map((f) => f.key).join(", ")}. Testing again…`);
       setTimeout(renderProfiles, 4000);
+    } catch (e) { toast(e.message, true); }
+  });
+
+  el.querySelectorAll("[data-retest]").forEach((b) => b.onclick = async () => {
+    try {
+      await api("/profiles/retest", { json: { kind: b.dataset.retest, name: b.dataset.n } });
+      toast("Testing again…");
+      setTimeout(renderProfiles, 5000);
     } catch (e) { toast(e.message, true); }
   });
 

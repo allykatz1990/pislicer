@@ -157,9 +157,10 @@ Settings page.
 - Not yet run against real OrcaSlicer on a Pi: the exact names of a few setting
   overrides (infill, brim) and the G-code file name Orca writes are being
   checked on the first runs.
-- Headless OrcaSlicer can't render plate thumbnails, so the printer's screen may
-  show no picture for these files.
-- No in-page G-code preview yet.
+- OrcaSlicer's command line never writes the plate thumbnail, so Pi Slicer draws
+  it itself from the toolpaths (app/thumbnail.py) at the sizes the printer
+  profile's "thumbnails" setting asks for. It's a drawing of the toolpaths, not
+  OrcaSlicer's rendered model view, so it looks a little different.
 
 ## Development
 

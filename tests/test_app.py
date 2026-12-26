@@ -368,29 +368,35 @@ def test_tidy_keeps_users_own_presets():
     assert "My ASA tuned" in procs
 
 
-def test_refused_setting_is_named_and_fixed(monkeypatch):
-    """Orca error -18: the page names the setting, and Fix resets it and slices again."""
+def test_refused_setting_is_fixed_automatically(monkeypatch):
+    """
+    Orca error -18 on import: the profile's test slice removes the refused
+    setting (so Orca's default applies), slices again and passes.
+    """
+    monkeypatch.setenv("FAKE_ORCA_REJECT", "sn_only_speed")
     weird = {"name": "SN odd process", "inherits": "0.20mm Standard @Acme", "from": "User",
              "sn_only_speed": "999"}
-    client.post("/api/profiles/upload", files={"file": ("w.json", json.dumps(weird).encode())})
-    monkeypatch.setenv("FAKE_ORCA_REJECT", "sn_only_speed")
-    up = upload_cube()
-    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
-                                        "machine": "VX S1 0.4 nozzle", "process": "SN odd process",
-                                        "filament": "VX Generic PETG"})
-    assert r.status_code == 200, r.text
-    job = wait_job(r.json()["job"])
-    assert job["status"] == "failed"
-    assert job["rejected"][0]["key"] == "sn_only_speed"
-    assert "sn_only_speed" in job["error"]
-    assert "Param values" in client.get(f"/api/jobs/{job['id']}/log").text
-    fix = client.post(f"/api/jobs/{job['id']}/fix").json()
-    assert fix["fixed"] == [{"key": "sn_only_speed", "profile": "SN odd process"}]
-    again = wait_job(fix["job"])
-    assert again["status"] == "done", again
+    rep = client.post("/api/profiles/upload", files={"file": ("w.json", json.dumps(weird).encode())}).json()
+    test = wait_job(rep["tests"][0]["job"])
+    assert test["status"] == "done", test
+    assert test["auto_fixed"] == [{"key": "sn_only_speed", "profile": "SN odd process"}]
     prof = [p for p in client.get("/api/profiles").json()["process"] if p["name"] == "SN odd process"][0]
     assert prof["reset_to_default"] == ["sn_only_speed"]
+    assert prof["tested"]["ok"] is True and "reset sn_only_speed" in prof["tested"]["message"]
 
+def test_empty_from_is_repaired_and_failed_tests_rerun():
+    """Orca exit -5 ("from ... unsupported"): stored profiles get from=User."""
+    from app import profiles as _pr
+    path = _pr.path_for("machine", "VX S1 0.4 nozzle")
+    data = json.loads(path.read_text()); data["from"] = ""; path.write_text(json.dumps(data))
+    assert {"kind": "machine", "name": "VX S1 0.4 nozzle"} in _pr.repair_stored()
+    assert json.loads(path.read_text())["from"] == "User"
+    _pr.mark_tested("machine", "VX S1 0.4 nozzle", False, "old failure")
+    r = client.post("/api/profiles/retest", json={}).json()
+    job = [t for t in r["tests"] if t["name"] == "VX S1 0.4 nozzle"][0]["job"]
+    assert wait_job(job)["status"] == "done"
+    m = [p for p in client.get("/api/profiles").json()["machine"] if p["name"] == "VX S1 0.4 nozzle"][0]
+    assert m["tested"]["ok"] is True
 
 def test_parses_real_orca_range_error():
     """The exact text OrcaSlicer printed for a converted Slicer Next profile (Dec 25)."""
@@ -400,3 +406,93 @@ def test_parses_real_orca_range_error():
            "run found error, return -18, exit...\n")
     assert slicer.rejected_settings(log) == [
         {"key": "retraction_distances_when_cut", "reason": "0 not in range [10, 18]"}]
+
+
+def test_thumbnail_is_drawn_and_embedded():
+    """The printer's screen picture: drawn from the toolpaths and put in the G-code like Orca does."""
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                        "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+                                        "filament": "VX Generic PETG"})
+    assert r.status_code == 200, r.text
+    job = wait_job(r.json()["job"])
+    assert job["status"] == "done", job
+    assert job["preview"] is True, job.get("thumbnail")
+    g = client.get(f"/api/jobs/{job['id']}/download").text
+    head = g.split("; HEADER_BLOCK_END", 1)[1][:300]
+    assert "; THUMBNAIL_BLOCK_START" in head
+    from app import thumbnail
+    import re as _re
+    sizes = _re.findall(r"; thumbnail begin (\d+x\d+) \d+", g)
+    assert sizes, g[:500]
+    png = client.get(f"/api/jobs/{job['id']}/preview.png")
+    assert png.status_code == 200 and png.content[:4] == b"\x89PNG"
+    # The embedded picture decodes and isn't empty.
+    import pathlib as _p
+    from PIL import Image
+    import io as _io
+    from app import jobs as _jobs
+    data = thumbnail.extract_largest(_jobs.gcode_path(job["id"]))
+    img = Image.open(_io.BytesIO(data))
+    assert img.getbbox() is not None
+
+
+def test_thumbnail_sizes_from_profile():
+    from app import thumbnail
+    assert thumbnail.sizes_from_profile({"thumbnails": "230x110/PNG"}) == [(230, 110, "PNG")]
+    assert thumbnail.sizes_from_profile({"thumbnails": ["96x96/PNG", "300x300/JPG"]}) == [
+        (96, 96, "PNG"), (300, 300, "JPG")]
+    assert thumbnail.sizes_from_profile({}) == [(230, 110, "PNG")]
+    assert thumbnail.colour_from_filament({"filament_colour": ["#1A2B3C"]}) == (26, 43, 60)
+
+
+def test_browser_viewer_parses_gcode(tmp_path):
+    """The phone-side viewer's parser (viewer.js), run with Node when it's installed."""
+    import shutil as _sh, subprocess
+    node = _sh.which("node")
+    if not node:
+        import pytest
+        pytest.skip("node not installed")
+    g = tmp_path / "t.gcode"
+    g.write_text("\n".join([
+        "G90", "M83", "G1 Z0.2", "G1 X10 Y10", ";TYPE:Outer wall", "G1 X20 Y10 E1",
+        "G3 X10 Y10 I-5 J0 E1",           # half circle: several pieces
+        "G1 Z0.6", "G1 X10 Y10",           # Z-hop travel: no new layer
+        "G1 Z0.4", ";TYPE:Sparse infill", "G1 X20 Y20 E1", "G1 X10 Y20 E0",  # E0: not extruding
+    ]))
+    out = json.loads(subprocess.run([node, str(pathlib.Path(__file__).parent / "viewer_parse.js"), str(g)],
+                                    capture_output=True, text=True, check=True).stdout)
+    assert out["layers"] == 2
+    assert [round(z, 2) for z in out["z"]] == [0.2, 0.4]
+    assert out["types"] == ["Outer wall", "Sparse infill"]
+    assert out["vertices"] > 6                       # the arc became several segments
+    assert out["bbox"][3] == 20 and out["bbox"][4] >= 15
+
+
+def test_temperature_overrides():
+    """Nozzle/bed boxes: shown from the filament profile, applied to the job's copy only."""
+    from app import profiles as _pr
+    f = {"nozzle_temperature": ["240"], "nozzle_temperature_initial_layer": ["245"],
+         "textured_plate_temp": ["80"], "textured_plate_temp_initial_layer": ["85"],
+         "hot_plate_temp": ["70"], "hot_plate_temp_initial_layer": ["70"]}
+    assert _pr.temperatures(f) == {"nozzle": 240, "bed": 80, "plate": "textured_plate_temp"}
+    out = _pr.apply_temperatures(dict(f), 250, 90)
+    assert out["nozzle_temperature"] == ["250"] and out["nozzle_temperature_initial_layer"] == ["255"]
+    assert out["textured_plate_temp"] == ["90"] and out["textured_plate_temp_initial_layer"] == ["95"]
+    assert out["hot_plate_temp"] == ["90"] and out["hot_plate_temp_initial_layer"] == ["90"]
+
+    t = client.get("/api/temperatures", params={"machine": "VX S1 0.4 nozzle",
+                                                "filament": "VX Generic PETG"}).json()
+    assert t["filament"] == "VX Generic PETG"
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                        "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+                                        "filament": "VX Generic PETG",
+                                        "options": {"nozzle_temp": 251, "bed_temp": 77}})
+    job = wait_job(r.json()["job"])
+    assert job["status"] == "done", job
+    used = json.loads(pathlib.Path(last_args()[last_args().index("--load-filaments") + 1]).read_text())
+    assert used["nozzle_temperature"][0] == "251"
+    stored = json.loads(_pr.path_for("filament", "VX Generic PETG").read_text())
+    assert stored.get("nozzle_temperature") != ["251"]          # the profile itself is unchanged
+    assert "nozzle_temp" not in client.get("/api/profiles/options/0.20 @VX S1").json()

@@ -10,6 +10,7 @@ model, the per-job filament profile, Orca's log and the finished G-code.
 """
 import datetime
 import json
+import logging
 import pathlib
 import queue
 import re
@@ -19,7 +20,9 @@ import time
 import traceback
 import uuid
 
-from . import addons, config, options, profiles, slicer
+from . import addons, config, options, profiles, slicer, thumbnail
+
+log = logging.getLogger("pislicer.jobs")
 
 _queue: "queue.Queue[str]" = queue.Queue()
 _lock = threading.Lock()
@@ -123,9 +126,21 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
     }
     _write(job_id, data)
     if not test_for:
-        profiles.remember_options(process, clean_opts)
+        # Temperatures belong to the filament, not the print profile, so they
+        # aren't remembered with the print profile's other options.
+        profiles.remember_options(process, {k: v for k, v in clean_opts.items()
+                                            if k not in ("nozzle_temp", "bed_temp")})
     _queue.put(job_id)
     return job_id
+
+
+def filament_for(filament: str | None, spool_id) -> str | None:
+    """Which filament profile a slice would use (the same choice create() makes)."""
+    if spool_id:
+        spool = addons.get_spool(int(spool_id))
+        if spool:
+            filament = filament or spool.get("orca_profile") or _filament_for_material(spool["material"])
+    return filament or profiles.load_library()["defaults"].get("filament")
 
 
 def _filament_for_material(material: str) -> str | None:
@@ -163,24 +178,60 @@ def _process(job_id: str) -> None:
     job = _update(job_id, status="slicing", started=time.time())
     jdir = _job_dir(job_id)
     p = job["paths"]
-    filament = pathlib.Path(p["filament"])
-    if job.get("spool"):
-        filament = _filament_for_spool(filament, job["spool"], jdir)
-    try:
-        result = slicer.slice_model(
-            model=jdir / job["model_file"], out_dir=jdir / "out",
-            machine=pathlib.Path(p["machine"]), process=pathlib.Path(p["process"]),
-            filament=filament, copies=job["copies"],
-            extra_args=options.to_args(job["options"]))
-    except RuntimeError as e:
-        _update(job_id, status="failed", error=str(e), finished=time.time(),
-                rejected=getattr(e, "rejected", []))
-        _report_test(job, False, str(e), job_id, getattr(e, "rejected", []))
-        return
+    auto_fixed = []
+    # Profiles converted from another slicer (Anycubic Slicer Next especially)
+    # can hold a value OrcaSlicer refuses, e.g. retraction_distances_when_cut = 0
+    # when Orca allows 10 to 18. Orca itself is the judge: when it names refused
+    # settings, remove them from the stored profiles (so Orca's own default
+    # applies), keep a backup, and slice again. A few rounds at most, because
+    # Orca lists every refused setting at once and one round normally does it.
+    for attempt in range(3):
+        filament = pathlib.Path(p["filament"])
+        if job.get("spool"):
+            filament = _filament_for_spool(filament, job["spool"], jdir)
+        temps = {k: job["options"].get(k) for k in ("nozzle_temp", "bed_temp")}
+        if any(v is not None for v in temps.values()):
+            # Temperature overrides from the Slice page, on this job's copy only;
+            # the stored filament profile keeps its own temperatures.
+            data = profiles.apply_temperatures(json.loads(filament.read_text()),
+                                               temps["nozzle_temp"], temps["bed_temp"])
+            filament = jdir / "filament_for_job.json"
+            filament.write_text(json.dumps(data, indent=2))
+        try:
+            result = slicer.slice_model(
+                model=jdir / job["model_file"], out_dir=jdir / "out",
+                machine=pathlib.Path(p["machine"]), process=pathlib.Path(p["process"]),
+                filament=filament, copies=job["copies"],
+                extra_args=options.to_args(job["options"]))
+            break
+        except RuntimeError as e:
+            rejected = getattr(e, "rejected", [])
+            fixed = _drop_settings(job, [r["key"] for r in rejected]) if rejected else []
+            if fixed and attempt < 2:
+                auto_fixed += fixed
+                log.info("job %s: reset %s to OrcaSlicer defaults, slicing again", job_id,
+                         [f["key"] for f in fixed])
+                _update(job_id, auto_fixed=auto_fixed)
+                continue
+            _update(job_id, status="failed", error=str(e), finished=time.time(),
+                    rejected=rejected, auto_fixed=auto_fixed)
+            _report_test(job, False, str(e), job_id, rejected)
+            return
 
     final = jdir / job["output_name"]
     shutil.move(str(result["gcode"]), final)
     stats = slicer.read_stats(final, jdir / "out")
+    # The picture the printer's screen (and the job card) shows. OrcaSlicer's
+    # command line doesn't write one, so thumbnail.py draws it from the
+    # toolpaths. A failure here only means no picture, never a failed slice.
+    pic = {}
+    if thumbnail.enabled():
+        try:
+            pic = thumbnail.add_to_gcode(final, pathlib.Path(p["machine"]), filament,
+                                         jdir / "out" / "preview.png")
+        except Exception as e:                 # noqa: BLE001 - keep the G-code either way
+            log.warning("thumbnail for %s failed: %s", job_id, e)
+            pic = {"error": str(e)[:200]}
     warnings = slicer.warnings_in(result["log"])
     spool = job.get("spool") or {}
     cost = None
@@ -195,8 +246,11 @@ def _process(job_id: str) -> None:
         status = "held"    # strict mode: show the warnings, hold the download back
     _update(job_id, status=status, finished=time.time(), stats=stats, cost=cost,
             spool_enough=enough, warnings=warnings, method=result["method"],
-            gcode=final.name, size=final.stat().st_size)
-    _report_test(job, True, f"Test cube sliced: {stats.get('time') or 'time unknown'}")
+            gcode=final.name, size=final.stat().st_size,
+            thumbnail=pic, preview=bool(pic.get("preview")), bed=pic.get("bed"))
+    fixed_note = (f" (reset {', '.join(sorted({f['key'] for f in auto_fixed}))} to OrcaSlicer's default)"
+                  if auto_fixed else "")
+    _report_test(job, True, f"Test cube sliced: {stats.get('time') or 'time unknown'}{fixed_note}", job_id)
 
 
 def _report_test(job: dict, ok: bool, message: str, job_id: str = "", rejected=None) -> None:
@@ -240,6 +294,23 @@ def fix_and_retry(job_id: str) -> dict:
     bad = [b["key"] for b in job.get("rejected") or []]
     if not bad:
         raise ValueError("That job didn't fail on refused settings")
+    fixed = _drop_settings(job, bad)
+    if not fixed:
+        raise ValueError("Those settings weren't found in the profiles this job used")
+    model = _job_dir(job_id) / job["model_file"]
+    new_id = create(model, job["model_name"], job["copies"], job["machine"], job["process"],
+                    None if job.get("spool") else job["filament"],
+                    (job.get("spool") or {}).get("id"), job.get("options") or {},
+                    test_for=job.get("test_for"))      # a profile test re-tests the profile
+    return {"job": new_id, "fixed": fixed}
+
+
+def _drop_settings(job: dict, bad: list) -> list:
+    """
+    Remove the named settings from the stored printer/process/filament profiles
+    this job used, so OrcaSlicer uses its own default for each. The old file is
+    copied to profiles/trash first. Returns [{key, profile}] for what changed.
+    """
     fixed = []
     for kind in ("machine", "process", "filament"):
         name = job[kind]
@@ -259,20 +330,21 @@ def fix_and_retry(job_id: str) -> dict:
             fixed.append({"key": k, "profile": name})
         path.write_text(json.dumps(data, indent=2))
         profiles.note_reset(kind, name, keys)
-    if not fixed:
-        raise ValueError("Those settings weren't found in the profiles this job used")
-    model = _job_dir(job_id) / job["model_file"]
-    new_id = create(model, job["model_name"], job["copies"], job["machine"], job["process"],
-                    None if job.get("spool") else job["filament"],
-                    (job.get("spool") or {}).get("id"), job.get("options") or {},
-                    test_for=job.get("test_for"))      # a profile test re-tests the profile
-    return {"job": new_id, "fixed": fixed}
+    return fixed
 
 
 def log_text(job_id: str) -> str:
     """OrcaSlicer's own output for a job, for troubleshooting."""
     path = _job_dir(job_id) / "out" / "orca.log"
     return path.read_text() if path.exists() else "No slicer log for this job (it may not have started)."
+
+
+def preview_path(job_id: str) -> pathlib.Path:
+    """The plate picture drawn for the job card (see thumbnail.py)."""
+    path = _job_dir(job_id) / "out" / "preview.png"
+    if not path.exists():
+        raise ValueError("No preview picture for this job")
+    return path
 
 
 def gcode_path(job_id: str) -> pathlib.Path:
