@@ -121,6 +121,25 @@ function renderSlice() {
     return;
   }
 
+  // Only the print and filament profiles that suit the chosen printer (its
+  // nozzle size and model), as the profiles themselves say. If none say they
+  // suit it, all are shown rather than an empty list.
+  const suits = (p) => !S.machine || !p.machines || p.machines.includes(S.machine);
+  const onlyFitting = (list) => { const f = list.filter(suits); return f.length ? f : list; };
+  const processes = onlyFitting(P.process), filaments = onlyFitting(P.filament);
+  const hidden = (P.process.length - processes.length) + (P.filament.length - filaments.length);
+  if (!processes.some((p) => p.name === S.process)) {
+    // The chosen print profile doesn't suit this printer: switch to your
+    // default if it suits, otherwise the first one that does.
+    const d = processes.find((p) => p.name === P.defaults.process) || processes[0];
+    S.process = d.name;
+    loadRemembered().then(renderSlice);
+    return;
+  }
+  if (!filaments.some((f) => f.name === S.filament)) {
+    S.filament = (filaments.find((f) => f.name === P.defaults.filament) || filaments[0] || {}).name;
+  }
+
   const o = S.opts;
   const tri = (key, label) => `
     <label>${label}
@@ -153,7 +172,8 @@ function renderSlice() {
       `<button class="chip ${m.name === S.machine ? "on" : ""}" data-name="${esc(m.name)}">${esc(m.label)}</button>`).join("")}</div>` : ""}
 
     <h2>Print profile</h2>
-    <div class="chips" id="processes">${P.process.map((p) =>
+    ${hidden ? `<div class="muted small" style="margin:-4px 0 8px">Showing the profiles for this printer's nozzle; ${hidden} other${hidden > 1 ? "s" : ""} hidden.</div>` : ""}
+    <div class="chips" id="processes">${processes.map((p) =>
       `<button class="chip ${p.name === S.process ? "on" : ""}" data-name="${esc(p.name)}">${esc(p.label)}
         ${p.note ? `<small>${esc(p.note)}</small>` : p.layer_height ? `<small>${esc(p.layer_height)} mm layers</small>` : ""}</button>`).join("")}</div>
 
@@ -171,7 +191,7 @@ function renderSlice() {
 
     ${!S.spools.length || S.spoolId == null ? `
       <h2>Filament</h2>
-      <div class="chips" id="filaments">${P.filament.map((f) =>
+      <div class="chips" id="filaments">${filaments.map((f) =>
         `<button class="chip ${f.name === S.filament ? "on" : ""}" data-name="${esc(f.name)}">${esc(f.label)}</button>`).join("")}</div>` : ""}
 
     <div class="card">
@@ -222,7 +242,9 @@ function renderSlice() {
   };
   $("#minus").onclick = () => { S.copies = Math.max(1, S.copies - 1); $("#copies").textContent = S.copies; };
   $("#plus").onclick = () => { S.copies = Math.min(50, S.copies + 1); $("#copies").textContent = S.copies; };
-  el.querySelectorAll("#machines .chip").forEach((b) => b.onclick = () => { S.machine = b.dataset.name; renderSlice(); });
+  el.querySelectorAll("#machines .chip").forEach((b) => b.onclick = () => {
+    S.machine = b.dataset.name; S.tempEdit = {}; renderSlice();
+  });
   el.querySelectorAll("#processes .chip").forEach((b) => b.onclick = async () => {
     S.process = b.dataset.name; await loadRemembered(); renderSlice();
   });

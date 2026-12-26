@@ -349,6 +349,7 @@ def _add_one(data: dict, inner: str, index: dict, lib: dict, replace: bool, repo
     entry["added"] = datetime.date.today().isoformat()
     entry["tested"] = None                   # set after the test slice
     entry["compat"] = compat_info
+    entry["parents"] = _parents(data, index)       # e.g. a "- Copy" printer's original
     # First preset of a kind becomes the default automatically.
     lib["defaults"].setdefault(kind, name)
     report["added"].append({"kind": kind, "name": name})
@@ -450,6 +451,16 @@ def bundled_printers() -> list:
 # Reading and managing the library
 # ---------------------------------------------------------------------------
 
+def _parents(data: dict, index: dict) -> list:
+    """The names a preset inherits from, nearest first (up to 10 levels)."""
+    out, name = [], (data.get("inherits") or "").strip()
+    while name and name not in out and len(out) < 10:
+        out.append(name)
+        parent = index.get(name)
+        name = ((parent or {}).get("inherits") or "").strip() if isinstance(parent, dict) else ""
+    return out
+
+
 def list_profiles() -> dict:
     """Everything the page needs to draw the profile pickers."""
     lib = load_library()
@@ -472,6 +483,18 @@ def list_profiles() -> dict:
                 "layer_height": _first(data.get("layer_height")),
             })
         out[kind] = sorted(rows, key=lambda r: r["label"].lower())
+    # For each print and filament profile, which of your printers it suits, so
+    # the Slice page can show only the ones for the printer you picked.
+    printers = {}
+    for name, meta in lib["machine"].items():
+        data = _read_json(config.PROFILES_DIR / "machine" / meta.get("file", _safe_filename(name)))
+        if data:
+            printers[name] = (data, meta.get("parents", []))
+    for kind in ("process", "filament"):
+        for row in out[kind]:
+            info = lib[kind].get(row["name"], {}).get("compat") or {}
+            row["machines"] = [m for m, (data, parents) in printers.items()
+                               if compat.fits_printer(row["name"], info, m, data, parents)]
     return out
 
 

@@ -102,3 +102,72 @@ def fits(preset: dict, printers: dict) -> bool:
     if any(r is None for r in results):
         return True                     # couldn't tell: keep it
     return any(results)
+
+
+# ---------------------------------------------------------------------------
+# Matching presets to one of your stored printers (for the Slice page)
+# ---------------------------------------------------------------------------
+
+_NOZZLE_IN_NAME = re.compile(r"(\d+(?:\.\d+)?)\s*(?:mm\s*)?nozzle", re.I)
+
+
+def nozzle_of(printer: dict):
+    v = printer.get("nozzle_diameter")
+    if isinstance(v, list):
+        v = v[0] if v else None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def nozzle_in_name(name: str):
+    m = _NOZZLE_IN_NAME.search(name or "")
+    return float(m.group(1)) if m else None
+
+
+def is_printer(listed: str, name: str, printer: dict, parents=()) -> bool:
+    """
+    Is the printer preset named `listed` (from a compatible_printers list) this
+    printer? True for the printer itself or one it was copied from. A copy you
+    made in your slicer ("... 0.4 nozzle - Copy") isn't on any list, so it also
+    counts as `listed` when that name is its printer model plus the same nozzle
+    size, e.g. "Anycubic Kobra S1 0.4 nozzle". The rest of the name has to be
+    only the nozzle, so "Kobra S1 Max" never matches a "Kobra S1".
+    """
+    if listed == name or listed in parents:
+        return True
+    model = str(printer.get("printer_model") or "").strip()
+    if not model or not listed.startswith(model):
+        return False
+    rest = listed[len(model):].strip()
+    if rest and not re.fullmatch(r"\d+(?:\.\d+)?\s*(?:mm\s*)?nozzle", rest, re.I):
+        return False
+    want = nozzle_in_name(rest) or 0.4          # Orca's names leave out the 0.4 default
+    have = nozzle_of(printer)
+    return have is not None and abs(want - have) < 1e-6
+
+
+def fits_printer(preset_name: str, compat_info: dict, name: str, printer: dict, parents=()) -> bool:
+    """
+    Does a stored process or filament preset suit one stored printer?
+    compat_info is what the preset said before it was stored (its
+    compatible_printers list or condition). A nozzle size in the preset's own
+    name ("@Anycubic Kobra S1 0.25 nozzle") must also match the printer's.
+    Anything that can't be judged is shown rather than hidden.
+    """
+    have = nozzle_of(printer)
+    named = nozzle_in_name(preset_name.split("@", 1)[1] if "@" in preset_name else "")
+    if named is not None and have is not None and abs(named - have) > 1e-6:
+        return False
+    names = (compat_info or {}).get("compatible_printers") or []
+    if isinstance(names, str):
+        names = [n for n in names.split(";") if n]
+    if names:
+        return any(is_printer(n, name, printer, parents) for n in names)
+    cond = (compat_info or {}).get("compatible_printers_condition") or ""
+    if isinstance(cond, list):
+        cond = cond[0] if cond else ""
+    if cond.strip():
+        return condition_matches(cond, printer) is not False
+    return True

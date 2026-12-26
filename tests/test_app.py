@@ -503,3 +503,26 @@ def test_page_links_are_stamped_so_phones_load_new_code():
     assert "/static/app.js?v=" in html and "/static/viewer.js?v=" in html
     assert client.get("/static/app.js").headers["cache-control"] == "no-cache"
     assert 'id="t_nozzle"' in client.get("/static/app.js").text
+
+
+def test_print_profiles_follow_the_printers_nozzle():
+    from app import compat
+    s1_04 = {"printer_model": "Anycubic Kobra S1", "nozzle_diameter": ["0.4"]}
+    s1_025 = {"printer_model": "Anycubic Kobra S1", "nozzle_diameter": ["0.25"]}
+    lst = {"compatible_printers": ["Anycubic Kobra S1 0.4 nozzle"]}
+    # The original printer, and a copy made in the slicer (no parents recorded).
+    assert compat.fits_printer("0.20mm Standard @Anycubic Kobra S1 0.4 nozzle", lst,
+                               "Anycubic Kobra S1 0.4 nozzle", s1_04)
+    assert compat.fits_printer("0.20mm Standard @Anycubic Kobra S1 0.4 nozzle", lst,
+                               "Anycubic Kobra S1 0.4 nozzle - Copy", s1_04)
+    # A 0.25 nozzle print profile never shows for a 0.4 printer, even without compat info.
+    assert not compat.fits_printer("0.08mm Standard @Anycubic Kobra S1 0.25 nozzle", {},
+                                   "Anycubic Kobra S1 0.4 nozzle - Copy", s1_04)
+    assert compat.fits_printer("0.08mm Standard @Anycubic Kobra S1 0.25 nozzle", {},
+                               "Anycubic Kobra S1 0.25 nozzle", s1_025)
+    # "Kobra S1 Max" isn't a "Kobra S1".
+    assert not compat.is_printer("Anycubic Kobra S1 Max 0.4 nozzle", "x", s1_04)
+    # Generic profiles show everywhere.
+    assert compat.fits_printer("My PLA", {}, "Anycubic Kobra S1 0.4 nozzle", s1_04)
+    rows = client.get("/api/profiles").json()["process"]
+    assert all("machines" in r for r in rows)
