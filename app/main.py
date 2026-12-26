@@ -38,7 +38,7 @@ from fastapi.staticfiles import StaticFiles
 from . import addons, config, jobs, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -101,9 +101,24 @@ def login(password: str = Form(...)):
 # Pages
 # ---------------------------------------------------------------------------
 
+def _asset_stamp() -> str:
+    """Changes whenever any page file changes (used to make phones load new code)."""
+    h = hashlib.sha1()
+    for f in sorted(STATIC.glob("*")):
+        if f.is_file():
+            h.update(f.name.encode()); h.update(str(f.stat().st_mtime_ns).encode())
+    return h.hexdigest()[:10]
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return (STATIC / "index.html").read_text()
+    # Phones (and the Android app's WebView) can keep an old app.js after an
+    # update. A stamp on each script and style link makes them fetch the new one.
+    stamp = _asset_stamp()
+    html = (STATIC / "index.html").read_text()
+    for name in ("app.js", "viewer.js", "style.css"):
+        html = html.replace(f"/static/{name}\"", f"/static/{name}?v={stamp}\"")
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/manifest.webmanifest")
@@ -115,6 +130,15 @@ def manifest():
 def service_worker():
     # Served from the root so it may control the whole app (needed to install it).
     return FileResponse(STATIC / "sw.js", media_type="application/javascript")
+
+
+@app.middleware("http")
+async def _revalidate_static(request: Request, call_next):
+    """Page files: the phone may keep a copy, but must ask the Pi if it changed."""
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")

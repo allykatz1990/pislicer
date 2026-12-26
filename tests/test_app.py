@@ -496,3 +496,10 @@ def test_temperature_overrides():
     stored = json.loads(_pr.path_for("filament", "VX Generic PETG").read_text())
     assert stored.get("nozzle_temperature") != ["251"]          # the profile itself is unchanged
     assert "nozzle_temp" not in client.get("/api/profiles/options/0.20 @VX S1").json()
+
+
+def test_page_links_are_stamped_so_phones_load_new_code():
+    html = client.get("/").text
+    assert "/static/app.js?v=" in html and "/static/viewer.js?v=" in html
+    assert client.get("/static/app.js").headers["cache-control"] == "no-cache"
+    assert 'id="t_nozzle"' in client.get("/static/app.js").text
