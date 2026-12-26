@@ -397,7 +397,7 @@ def _queue_tests(added: list) -> list:
 @app.get("/api/temperatures")
 def temperatures(machine: str = "", filament: str = "", spool: int | None = None):
     """The nozzle and bed temperature the Slice page shows before you change them."""
-    name = jobs.filament_for(filament or None, spool)
+    name = jobs.filament_for(filament or None, spool, machine or None)
     if not name:
         return {"nozzle": None, "bed": None, "filament": None}
     try:

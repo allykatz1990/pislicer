@@ -526,3 +526,25 @@ def test_print_profiles_follow_the_printers_nozzle():
     assert compat.fits_printer("My PLA", {}, "Anycubic Kobra S1 0.4 nozzle", s1_04)
     rows = client.get("/api/profiles").json()["process"]
     assert all("machines" in r for r in rows)
+
+
+def test_spool_uses_the_filament_profile_for_the_printers_nozzle(monkeypatch):
+    """Dec 25: a PETG spool got the 0.25 nozzle PETG profile on a 0.4 printer (3x the time)."""
+    from app import addons, profiles as _pr
+    path = _pr.path_for("machine", "VX S1 0.4 nozzle")
+    data = json.loads(path.read_text()); data["nozzle_diameter"] = ["0.4"]; path.write_text(json.dumps(data))
+    for n in ("0.25", "0.4"):
+        fil = {"name": f"Acme PETG @VX S1 {n} nozzle", "inherits": "Acme PLA", "filament_type": ["PETG"]}
+        client.post("/api/profiles/upload", files={"file": (f"{n}.json", json.dumps(fil).encode())})
+    spool = {"id": 13, "name": "Red", "vendor": "Acme", "material": "PETG", "color": "FF0000",
+             "left_g": 500, "location": "", "density": 1.27, "orca_profile": None,
+             "cost_per_g": None, "ace_slot": None}
+    monkeypatch.setattr(addons, "get_spool", lambda sid: spool if sid == 13 else None)
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                        "machine": "VX S1 0.4 nozzle",
+                                        "process": "0.20 @VX S1", "spool_id": 13})
+    assert r.status_code == 200, r.text
+    assert wait_job(r.json()["job"])["filament"] == "Acme PETG @VX S1 0.4 nozzle"
+    t = client.get("/api/temperatures", params={"machine": "VX S1 0.4 nozzle", "spool": 13}).json()
+    assert t["filament"] == "Acme PETG @VX S1 0.4 nozzle"

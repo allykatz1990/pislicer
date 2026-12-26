@@ -93,7 +93,7 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
         spool = addons.get_spool(int(spool_id))
         if spool is None:
             raise ValueError("That spool wasn't found in Spoolman")
-        filament = filament or spool.get("orca_profile") or _filament_for_material(spool["material"])
+        filament = filament or spool.get("orca_profile") or _filament_for_material(spool["material"], machine)
     if not filament:
         filament = profiles.load_library()["defaults"].get("filament")
     if not filament:
@@ -134,22 +134,34 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
     return job_id
 
 
-def filament_for(filament: str | None, spool_id) -> str | None:
+def filament_for(filament: str | None, spool_id, machine: str | None = None) -> str | None:
     """Which filament profile a slice would use (the same choice create() makes)."""
     if spool_id:
         spool = addons.get_spool(int(spool_id))
         if spool:
-            filament = filament or spool.get("orca_profile") or _filament_for_material(spool["material"])
+            filament = filament or spool.get("orca_profile") or _filament_for_material(spool["material"], machine)
     return filament or profiles.load_library()["defaults"].get("filament")
 
 
-def _filament_for_material(material: str) -> str | None:
-    """Your default filament profile for a material, if one matches by name/type."""
+def _filament_for_material(material: str, machine: str | None = None) -> str | None:
+    """
+    The filament profile to use for a spool that doesn't name one: one of that
+    material that suits the chosen printer. A vendor folder holds one per nozzle
+    size ("Anycubic PETG @Anycubic Kobra S1 0.25 nozzle", "... 0.4 nozzle"), and
+    the 0.25 one limits flow to a trickle, so picking the first by name made a
+    0.4 nozzle print take three times as long (Dec 25). Your default filament
+    wins when it is that material and suits the printer.
+    """
     lib = profiles.list_profiles()
-    for row in lib["filament"]:
-        if (row.get("material") or "").upper() == material.upper():
+    same = [r for r in lib["filament"] if (r.get("material") or "").upper() == material.upper()]
+    if machine:
+        suits = [r for r in same if machine in (r.get("machines") or [])]
+        same = suits or same                       # nothing suits: fall back to any match
+    default = lib["defaults"].get("filament")
+    for row in same:
+        if row["name"] == default:
             return row["name"]
-    return None
+    return same[0]["name"] if same else None
 
 
 def _filament_for_spool(base: pathlib.Path, spool: dict, jdir: pathlib.Path) -> pathlib.Path:
