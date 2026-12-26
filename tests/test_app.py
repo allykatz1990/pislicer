@@ -620,3 +620,56 @@ def test_ssh_password_is_never_sent_back():
     assert s["printer_ssh_password"] == "set"
     client.post("/api/settings", json={"printer_ssh_password_new": " "})
     assert client.get("/api/settings").json()["settings"]["printer_ssh_password"] == ""
+
+
+def test_ace_lan_handshake_decrypts_broker_credentials(monkeypatch):
+    """PROTOCOL.md section 3: AES-128-CBC with the second half of the token, IV from data.token."""
+    import base64 as _b64
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from app import ace
+    token = "0123456789abcdeffedcba9876543210"
+    creds = {"broker": "mqtts://10.0.0.9:9883", "username": "u", "password": "p", "deviceId": "dev1"}
+    iv = b"ivsource".ljust(16, b"\0")
+    pad = padding.PKCS7(128).padder()
+    raw = pad.update(json.dumps(creds).encode()) + pad.finalize()
+    enc = Cipher(algorithms.AES(token[16:].encode()), modes.CBC(iv)).encryptor()
+    info = _b64.b64encode(enc.update(raw) + enc.finalize()).decode()
+
+    class R:
+        def __init__(self, text): self.text = text
+        def json(self): return json.loads(self.text)
+    monkeypatch.setattr(ace.requests, "get", lambda url, timeout: R(json.dumps(
+        {"ctrlType": "lan", "token": token, "ctrlInfoUrl": "http://10.0.0.9:18910/ctrl", "modelId": "20025"})))
+    monkeypatch.setattr(ace.requests, "post", lambda url, timeout: R(json.dumps(
+        {"code": 200, "data": {"info": info, "token": "ivsource"}})))
+    out = ace.handshake("10.0.0.9")
+    assert out == {"host": "10.0.0.9", "port": 9883, "tls": True, "username": "u", "password": "p",
+                   "device_id": "dev1", "model_id": "20025"}
+    monkeypatch.setattr(ace.requests, "get", lambda url, timeout: R(json.dumps(
+        {"ctrlType": "cloud", "token": token, "ctrlInfoUrl": "x", "modelId": "20025"})))
+    with pytest.raises(ace.AceError, match="LAN Mode is off"):
+        ace.handshake("10.0.0.9")
+
+
+def test_ace_drying_commands_and_limits(monkeypatch):
+    from app import ace
+    sent = []
+    monkeypatch.setattr(ace, "_creds", {"x": 1})
+    monkeypatch.setattr(ace, "_exchange", lambda c, kind, action, data: (sent.append((kind, action, data)),
+        {"type": kind, "code": 200, "data": {"multi_color_box": [{"id": 0, "model_id": 40002, "temp": 24,
+         "drying_status": {"status": 0}, "slots": [{"type": "PETG"}]}]}})[1])
+    st = ace.status()
+    assert st["boxes"][0]["max_temp"] == 65 and st["boxes"][0]["materials"] == ["PETG"]
+    r = ace.start_drying(0, 80, 240, model_id=40002)          # ACE Pro 2: capped at 65
+    assert r["temp"] == 65
+    assert sent[-1][:2] == ("multiColorBox", "setDry")
+    assert sent[-1][2]["multi_color_box"][0]["drying_status"] == {"status": 1, "target_temp": 65,
+                                                                  "duration": 240, "remain_time": None}
+    assert ace.start_drying(0, 65, 240, model_id=40001)["temp"] == 55   # ACE Pro: capped at 55
+    ace.stop_drying(0)
+    assert sent[-1][2]["multi_color_box"][0]["drying_status"]["status"] == 0
+    # The printer's own refusal comes back as an error.
+    monkeypatch.setattr(ace, "_exchange", lambda *a: {"type": "multiColorBox", "code": 11505})
+    with pytest.raises(ace.AceError, match="11505"):
+        ace.start_drying(0, 55, 60)

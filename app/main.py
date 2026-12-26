@@ -35,10 +35,10 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import addons, config, jobs, profiles, slicer
+from . import ace, addons, config, jobs, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -308,6 +308,28 @@ async def send(job_id: str, request: Request):
     except Exception:
         raise HTTPException(502, "The printer didn't answer. Is it on and on the network?")
     return {"ok": True, "result": result}
+
+
+@app.get("/api/ace")
+def ace_status():
+    """The ACE dryer card: each unit's temperature and dryer state (printer LAN Mode)."""
+    try:
+        return {"ok": True, **ace.status()}
+    except ace.AceError as e:
+        return {"ok": False, "error": str(e), "boxes": [], "presets": ace.PRESETS}
+
+
+@app.post("/api/ace/dry")
+async def ace_dry(request: Request):
+    """Start ({box, temp, minutes, model_id}) or stop ({box, stop: true}) drying."""
+    body = await request.json()
+    try:
+        if body.get("stop"):
+            return ace.stop_drying(int(body.get("box", 0)))
+        return ace.start_drying(int(body.get("box", 0)), int(body["temp"]), int(body["minutes"]),
+                                body.get("model_id"))
+    except (KeyError, TypeError, ValueError) as e:
+        raise HTTPException(400, str(e) or "Give a temperature and a time")
 
 
 @app.post("/api/jobs/{job_id}/fix")

@@ -465,13 +465,75 @@ async function renderJobs() {
   el.innerHTML = `<div class="muted">Loading…</div>`;
   let rows = [];
   try { rows = (await api("/jobs")).filter((j) => !j.test_for); } catch (e) { el.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
-  if (!rows.length) { el.innerHTML = `<div class="card muted">No slices yet.</div>`; return; }
-  el.innerHTML = `<div class="card list">${rows.map((j) => `
+  if (!rows.length) { el.innerHTML = `<div id="dryer"></div><div class="card muted">No slices yet.</div>`; renderDryer(); return; }
+  el.innerHTML = `<div id="dryer"></div><div class="card list">${rows.map((j) => `
       <div class="item" data-id="${j.id}">
         <div class="row between"><b>${esc(j.model_name)}</b><span class="small ${j.status === "failed" ? "err" : "muted"}">${esc(j.status)}</span></div>
         <div class="muted small">${j.copies} cop${j.copies > 1 ? "ies" : "y"} · ${esc(j.process)} · ${esc((j.created || "").replace("T", " "))}</div>
       </div>`).join("")}</div><div id="jobDetail"></div>`;
   el.querySelectorAll(".item").forEach((it) => it.onclick = () => watchJob(it.dataset.id, $("#jobDetail")));
+  renderDryer();
+}
+
+// ACE dryer card (top of the Jobs tab). Talks to the printer's LAN Mode
+// through the Pi (app/ace.py). Shown only when a printer address is set.
+async function renderDryer() {
+  const box = $("#dryer");
+  if (!box || !S.features.printer.configured) return;
+  box.innerHTML = `<div class="card"><b>ACE dryer</b> <span class="muted small">checking…</span></div>`;
+  let r;
+  try { r = await api("/ace"); } catch (e) { r = { ok: false, error: e.message, boxes: [] }; }
+  if (!r.ok) {
+    box.innerHTML = `<div class="card"><b>ACE dryer</b><p class="muted small">${esc(r.error)}</p>
+      <button class="btn sm" id="dryRetry">Try again</button></div>`;
+    $("#dryRetry").onclick = renderDryer;
+    return;
+  }
+  const hm = (m) => m == null ? "" : `${Math.floor(m / 60)}h ${m % 60}m`;
+  const presets = r.presets || {};
+  box.innerHTML = r.boxes.map((b) => {
+    const name = r.boxes.length > 1 ? `ACE ${b.id + 1}` : "ACE dryer";
+    if (b.drying) {
+      return `<div class="card"><b>${name}</b> <span class="okc small">drying</span>
+        <p class="small">${b.target_temp}°C, ${hm(b.remain_time)} left of ${hm(b.duration)}. Now ${b.temp ?? "–"}°C inside.</p>
+        <button class="btn danger" data-dry-stop="${b.id}">Stop drying</button></div>`;
+    }
+    // Start with the preset for the first material loaded in this unit.
+    const mat = (b.materials || []).find((m) => presets[m]) || "PLA";
+    const [t, mins] = presets[mat] || [45, 240];
+    return `<div class="card"><b>${name}</b> <span class="muted small">idle · ${b.temp ?? "–"}°C inside</span>
+      <div class="chips" style="margin:8px 0">${Object.keys(presets).map((m) =>
+        `<button class="chip ${m === mat ? "on" : ""}" data-dry-mat="${m}" data-box="${b.id}">${m}</button>`).join("")}</div>
+      <div class="grid2">
+        <label>Temperature (°C, up to ${b.max_temp})<input type="number" id="dryT${b.id}" min="35" max="${b.max_temp}"
+          value="${Math.min(t, b.max_temp)}"></label>
+        <label>Hours<input type="number" id="dryH${b.id}" min="0.5" max="24" step="0.5" value="${mins / 60}"></label>
+      </div>
+      <button class="btn primary" data-dry-start="${b.id}" data-model="${b.model_id ?? ""}">Start drying</button></div>`;
+  }).join("") || `<div class="card muted">No ACE unit reported by the printer.</div>`;
+
+  box.querySelectorAll("[data-dry-mat]").forEach((c) => c.onclick = () => {
+    const id = c.dataset.box, [t, mins] = presets[c.dataset.dryMat];
+    const tIn = $("#dryT" + id);
+    tIn.value = Math.min(t, +tIn.max); $("#dryH" + id).value = mins / 60;
+    box.querySelectorAll(`[data-dry-mat][data-box="${id}"]`).forEach((x) => x.classList.toggle("on", x === c));
+  });
+  box.querySelectorAll("[data-dry-start]").forEach((b) => b.onclick = async () => {
+    const id = +b.dataset.dryStart;
+    const temp = +$("#dryT" + id).value, minutes = Math.round(+$("#dryH" + id).value * 60);
+    b.disabled = true;
+    try {
+      const res = await api("/ace/dry", { json: { box: id, temp, minutes, model_id: b.dataset.model || null } });
+      toast(`Drying at ${res.temp}°C for ${hm(res.minutes)}`);
+    } catch (e) { toast(e.message, true); }
+    setTimeout(renderDryer, 2500);
+  });
+  box.querySelectorAll("[data-dry-stop]").forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    try { await api("/ace/dry", { json: { box: +b.dataset.dryStop, stop: true } }); toast("Drying stopped"); }
+    catch (e) { toast(e.message, true); }
+    setTimeout(renderDryer, 2500);
+  });
 }
 
 // =====================================================================

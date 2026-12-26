@@ -164,6 +164,15 @@ enter another SSH password in Settings. If the setting can't be changed,
 nothing is sent. The setting stays as last set, which also applies to prints
 started from Mainsail or Fluidd.
 
+## ACE dryer (Anycubic LAN Mode)
+
+The Jobs tab has an **ACE dryer** card: each ACE unit's temperature, and Start
+or Stop drying with a temperature and a time (material presets fill them in).
+It talks to the printer's own **LAN Mode** broker, following the protocol
+notes in [anycubic-lan](https://github.com/Nino6689/anycubic-lan) (MIT). No
+SSH and no printer changes. The ACE Pro is capped at 55 °C, other units at
+65 °C (the ACE Pro 2's limit). If LAN Mode is off, the card says so.
+
 ## Known gaps
 
 - Not yet run against real OrcaSlicer on a Pi: the exact names of a few setting
