@@ -214,10 +214,12 @@ def _process(job_id: str) -> None:
                                                temps["nozzle_temp"], temps["bed_temp"])
             filament = jdir / "filament_for_job.json"
             filament.write_text(json.dumps(data, indent=2))
-        # The bed plate goes into this job's copy of the printer profile as
-        # default_bed_type, which OrcaSlicer's command line reads to pick the
-        # plate (and so the bed temperature, and the Kobra S1's leveling
-        # temperature). Without it Orca uses the Cool Plate.
+        # The bed plate picks the bed temperature (and the Kobra S1's leveling
+        # temperature). OrcaSlicer 2.5.4's command line takes it as
+        # --curr-bed-type, applied over the loaded profiles; without it, it
+        # uses the Cool Plate and its 35 C bed. (Newer Orca also reads the
+        # printer profile's default_bed_type, so the job's copy of the printer
+        # profile carries it too.)
         mdata = json.loads(pathlib.Path(p["machine"]).read_text())
         mdata["default_bed_type"] = plate
         machine_file = jdir / "machine_for_job.json"
@@ -227,7 +229,7 @@ def _process(job_id: str) -> None:
                 model=jdir / job["model_file"], out_dir=jdir / "out",
                 machine=machine_file, process=pathlib.Path(p["process"]),
                 filament=filament, copies=job["copies"],
-                extra_args=options.to_args(job["options"]))
+                extra_args=options.to_args(job["options"]) + ["--curr-bed-type", plate])
             break
         except RuntimeError as e:
             rejected = getattr(e, "rejected", [])

@@ -571,6 +571,8 @@ def test_bed_plate_is_always_set_and_remembered_per_printer():
 
     job, m = slice_with({})
     assert job["plate"] == "Textured PEI Plate" and m["default_bed_type"] == "Textured PEI Plate"
+    args = last_args()
+    assert args[args.index("--curr-bed-type") + 1] == "Textured PEI Plate"   # what Orca 2.5.4 reads
     job, m = slice_with({"bed_type": "High Temp Plate"})
     assert m["default_bed_type"] == "High Temp Plate"
     t = client.get("/api/temperatures", params=base).json()     # remembered for this printer
