@@ -20,7 +20,7 @@ import time
 import traceback
 import uuid
 
-from . import addons, config, options, profiles, slicer, thumbnail
+from . import addons, mirror, config, options, profiles, slicer, thumbnail
 
 log = logging.getLogger("pislicer.jobs")
 
@@ -108,6 +108,9 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
     model = slicer.normalize_model(model)
 
     stem = short_name(pathlib.Path(original_name).stem)
+    # Mirrored copies count on top of the original, as asked for (Dec 29):
+    # 1 copy = the part plus 1 mirrored, 15 copies = 16 parts, 8 of each.
+    parts = copies + 1 if clean_opts.get("mirror") else copies
     data = {
         "id": job_id,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -115,12 +118,13 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
         "model_name": original_name,
         "model_file": model.name,
         "copies": copies,
+        "parts": parts,                    # pieces asked for on the plate
         "machine": machine, "process": process, "filament": filament,
         "spool": spool,
         "options": clean_opts,
         "paths": {"machine": str(machine_path), "process": str(process_path),
                   "filament": str(filament_path)},
-        "output_name": f"{stem}_x{copies}_{short_name(process)[:16]}.gcode",
+        "output_name": f"{stem}_x{parts}{'_mirror' if clean_opts.get('mirror') else ''}_{short_name(process)[:16]}.gcode",
         # Set when this job is the test slice for a newly uploaded profile.
         "test_for": test_for,
     }
@@ -132,7 +136,9 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
                                             if k not in ("nozzle_temp", "bed_temp", "bed_type",
                                                          # remembered on the phone instead, across profiles:
                                                          "fuzzy_skin", "fuzzy_thickness",
-                                                         "fuzzy_point_distance", "first_layer_height")})
+                                                         "fuzzy_point_distance", "first_layer_height",
+                                                         # per model, not per profile:
+                                                         "mirror", "mirror_axis")})
         if clean_opts.get("bed_type"):
             profiles.remember_plate(machine, clean_opts["bed_type"])   # the plate is per printer
     _queue.put(job_id)
@@ -205,6 +211,22 @@ def _process(job_id: str) -> None:
     # settings, remove them from the stored profiles (so Orca's own default
     # applies), keep a backup, and slice again. A few rounds at most, because
     # Orca lists every refused setting at once and one round normally does it.
+    files = None
+    if job["options"].get("mirror"):
+        # Half as is, half mirrored (mirror.py): two STL files, each loaded
+        # as many times as needed. Rotation and scale are baked into both.
+        o = job["options"]
+        try:
+            orig, mirr = mirror.prepare_model(jdir / job["model_file"], jdir / "mirror",
+                                              o.get("mirror_axis", "x"), o.get("rotate_z") or 0.0,
+                                              o.get("scale_pct") or 100.0)
+        except (RuntimeError, ValueError) as e:
+            _update(job_id, status="failed", error=f"Couldn't make the mirrored copy: {e}",
+                    finished=time.time())
+            return
+        n_orig, n_mirr = mirror.split(job.get("parts") or job["copies"] + 1)
+        files = [orig] * n_orig + [mirr] * n_mirr
+        _update(job_id, mirror={"axis": o.get("mirror_axis", "x"), "as_is": n_orig, "mirrored": n_mirr})
     for attempt in range(3):
         filament = pathlib.Path(p["filament"])
         if job.get("spool"):
@@ -231,7 +253,7 @@ def _process(job_id: str) -> None:
             result = slicer.slice_model(
                 model=jdir / job["model_file"], out_dir=jdir / "out",
                 machine=machine_file, process=pathlib.Path(p["process"]),
-                filament=filament, copies=job["copies"],
+                filament=filament, copies=job["copies"], files=files,
                 extra_args=options.to_args(job["options"]) + ["--curr-bed-type", plate])
             break
         except RuntimeError as e:

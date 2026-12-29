@@ -74,6 +74,10 @@ def clean(opts: dict) -> dict:
     flh = _num(opts.get("first_layer_height"))
     if flh:
         o["first_layer_height"] = max(0.05, min(1.0, flh))
+    # Mirrored copies (mirror.py): half the parts mirrored across one axis.
+    if opts.get("mirror"):
+        o["mirror"] = True
+        o["mirror_axis"] = opts.get("mirror_axis") if opts.get("mirror_axis") in ("x", "y", "z") else "x"
     if opts.get("bed_type") in PLATES:
         o["bed_type"] = opts["bed_type"]
     # Custom settings: free_form is what's ticked (sent to the slicer),
@@ -100,9 +104,11 @@ def to_args(o: dict) -> list[str]:
     args = []
     if "auto_orient" in o:
         args += ["--orient", "1" if o["auto_orient"] else "0"]
-    if o.get("rotate_z"):
+    # With mirrored copies the rotation and scale are already in the two STL
+    # files (mirror.prepare), so they're not passed again.
+    if o.get("rotate_z") and not o.get("mirror"):
         args += ["--rotate", str(o["rotate_z"])]
-    if o.get("scale_pct"):
+    if o.get("scale_pct") and not o.get("mirror"):
         args += ["--scale", str(round(o["scale_pct"] / 100, 4))]   # percent -> factor
     if o.get("layer_height"):
         args += ["--layer-height", str(o["layer_height"])]

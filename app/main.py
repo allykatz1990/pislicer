@@ -40,7 +40,7 @@ from fastapi.staticfiles import StaticFiles
 from . import ace, addons, config, jobs, presets, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):

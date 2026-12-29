@@ -108,6 +108,19 @@ Actions are signed with your own key if you add the signing secrets listed in
 `.github/workflows/android.yml`; otherwise with a debug key, which means a new
 version may need the old app uninstalled first.
 
+## Mirrored copies
+
+Tick **Mirrored copies** under Copies, and pick the axis: left/right (X),
+front/back (Y) or upside down (Z). Copies then count on top of the original:
+1 copy gives the part and its mirror image, 15 copies give 16 parts, 8 as is
+and 8 mirrored. With an odd total the extra part is as is; the page shows the
+split before you slice. The page's rotation and scale are applied first, so
+the mirror is of the part as you set it up. OrcaSlicer's command line has no
+mirror option, so the Pi writes the two versions as STL files (app/mirror.py);
+3MF, OBJ and STEP models are turned into STL by OrcaSlicer first, and a model
+with several objects becomes one part. Auto-orient, if on, turns each part
+separately.
+
 ## Presets
 
 "Save current settings" at the top of the Slice page saves the printer, print

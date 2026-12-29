@@ -101,11 +101,27 @@ def orca_version() -> str:
     return _version_cache
 
 
+def export_stl(model: pathlib.Path, out_dir: pathlib.Path) -> list[pathlib.Path]:
+    """
+    Any model OrcaSlicer reads (3MF, OBJ, STEP...) as STL files, one per object,
+    written by OrcaSlicer itself (--export-stl puts them in out_dir/stl/).
+    Used by mirrored copies (mirror.py), which work on STL triangles.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    code, log = _run(_base_cmd() + ["--export-stl", "--outputdir", str(out_dir), str(model)], out_dir)
+    stls = sorted((out_dir / "stl").glob("*.stl")) or sorted(out_dir.glob("*.stl"))
+    if code != 0 or not stls:
+        raise SliceError("OrcaSlicer couldn't turn this model into STL for mirroring. " + _explain(log, code))
+    return stls
+
+
 def slice_model(model: pathlib.Path, out_dir: pathlib.Path, machine: pathlib.Path,
                 process: pathlib.Path, filament: pathlib.Path, copies: int,
-                extra_args: list[str]) -> dict:
+                extra_args: list[str], files: list | None = None) -> dict:
     """
     Slice one model. Returns {"gcode": path, "log": text, "method": ...}.
+    files=[paths] instead loads exactly those files, each once, on one plate
+    (mirrored copies: the original N times and the mirrored file M times).
     Raises RuntimeError with Orca's own message when slicing fails.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -120,7 +136,9 @@ def slice_model(model: pathlib.Path, out_dir: pathlib.Path, machine: pathlib.Pat
         gcodes = sorted(out_dir.glob("*.gcode"))
         return code, log, (gcodes[0] if gcodes else None), method
 
-    if copies > 1:
+    if files:
+        code, log, gcode, method = attempt([str(f) for f in files], [], "files")
+    elif copies > 1:
         code, log, gcode, method = attempt([str(model)], ["--repetitions", str(copies)],
                                            "repetitions")
         if code != 0 or gcode is None:

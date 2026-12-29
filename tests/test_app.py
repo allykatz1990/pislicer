@@ -885,3 +885,66 @@ def test_new_install_starts_with_kobra_s1_off(tmp_path, monkeypatch):
     assert cfg.kobra_s1() is True
     cfg.init_kobra_s1(existing_install=False)      # decided once, never changed again
     assert cfg.kobra_s1() is True
+
+
+def _signed_volume(tris):
+    """Positive when the triangles face outwards (right-hand rule)."""
+    v = 0.0
+    for a, b, c in tris:
+        v += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+              + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6
+    return v
+
+
+def _lopsided_stl(path):
+    """An L: a 20x10x5 bar with a 5x5x15 post at its +X, +Y corner. Lopsided on every axis."""
+    from app import mirror
+    def box(x0, y0, z0, x1, y1, z1):
+        p = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+             (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+        f = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+             (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+        return [(p[a], p[b], p[c]) for a, b, c in f]
+    tris = box(0, 0, 0, 20, 10, 5) + box(15, 5, 5, 20, 10, 20)
+    mirror._write_stl(path, tris)
+    return tris
+
+
+def test_mirror_flips_the_part_and_keeps_it_outside_out(tmp_path):
+    from app import mirror
+    src = tmp_path / "l.stl"
+    tris = _lopsided_stl(src)
+    assert _signed_volume(tris) > 0
+    for axis, i in (("x", 0), ("y", 1), ("z", 2)):
+        orig, mirr = mirror.prepare(src, tmp_path / axis, axis)
+        a, b = mirror._read_stl(orig), mirror._read_stl(mirr)
+        assert _signed_volume(b) > 0                      # not inside out
+        assert abs(_signed_volume(a) - _signed_volume(b)) < 1e-3
+        assert min(v[2] for t in b for v in t) == 0       # sits on the bed, even upside down
+        # The post's centre moves to the other side along the mirror axis only.
+        post = lambda m: [sum(v[k] for t in m for v in t if v[2] > 5) for k in range(3)]
+        pa, pb = post(a), post(b)
+        if axis != "z":
+            assert pa[i] > 0 > pb[i] and abs(pa[1 - i] - pb[1 - i]) < 1e-6
+    # Rotation is applied before mirroring: 90 degrees turns +X into +Y.
+    orig, _ = mirror.prepare(src, tmp_path / "r", "x", rotate_z=90)
+    xs = [v[0] for t in mirror._read_stl(orig) for v in t]
+    assert max(xs) <= 1e-4 and min(xs) >= -10 - 1e-4
+    assert mirror.split(2) == (1, 1) and mirror.split(16) == (8, 8) and mirror.split(3) == (2, 1)
+
+
+def test_mirrored_copies_load_both_files():
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 2,
+                                        "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+                                        "filament": "VX Generic PETG",
+                                        "options": {"mirror": True, "mirror_axis": "y", "rotate_z": 30}})
+    job = wait_job(r.json()["job"])
+    assert job["status"] == "done", job
+    args = last_args()
+    assert sum(a.endswith("original.stl") for a in args) == 2
+    assert sum(a.endswith("mirrored.stl") for a in args) == 1
+    assert "--rotate" not in args                          # baked into the files
+    assert job["parts"] == 3 and job["mirror"] == {"axis": "y", "as_is": 2, "mirrored": 1}
+    kept = client.get("/api/profiles/options/0.20 @VX S1").json()
+    assert "mirror" not in kept                            # per model, not remembered

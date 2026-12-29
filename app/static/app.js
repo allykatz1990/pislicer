@@ -199,6 +199,16 @@ function renderSlice() {
           <button class="btn" id="minus">−</button><output id="copies">${S.copies}</output><button class="btn" id="plus">+</button>
         </div>
       </div>
+      <div class="row" style="margin-top:10px">
+        <label class="row" style="margin:0;flex:1;color:var(--text)"><input type="checkbox" id="o_mirror" data-opt="mirror"
+          ${o.mirror ? "checked" : ""}> Mirrored copies</label>
+        <select id="o_mirror_axis" data-opt="mirror_axis" data-kind="plate" style="flex:1" ${o.mirror ? "" : "hidden"}>
+          <option value="x" ${(o.mirror_axis || "x") === "x" ? "selected" : ""}>Left/right (X)</option>
+          <option value="y" ${o.mirror_axis === "y" ? "selected" : ""}>Front/back (Y)</option>
+          <option value="z" ${o.mirror_axis === "z" ? "selected" : ""}>Upside down (Z)</option>
+        </select>
+      </div>
+      <div class="muted small" id="mirrorNote"></div>
     </div>
 
     ${P.machine.length > 1 ? `<h2>Printer</h2><div class="chips" id="machines">${P.machine.map((m) =>
@@ -293,8 +303,21 @@ function renderSlice() {
     } catch (err) { toast(err.message, true); }
     renderSlice();
   };
-  $("#minus").onclick = () => { S.copies = Math.max(1, S.copies - 1); $("#copies").textContent = S.copies; };
-  $("#plus").onclick = () => { S.copies = Math.min(50, S.copies + 1); $("#copies").textContent = S.copies; };
+  // Mirrored copies: each copy is on top of the original (1 copy = the part
+  // and its mirror image; 15 copies = 16 parts, 8 of each). An odd total puts
+  // the extra one as is. The Pi does the same split (mirror.split).
+  const mirrorNote = () => {
+    const on = $("#o_mirror").checked;
+    $("#o_mirror_axis").hidden = !on;
+    if (!on) { $("#mirrorNote").textContent = ""; return; }
+    const total = S.copies + 1, mirrored = Math.floor(total / 2);
+    $("#mirrorNote").textContent = `${total} parts on the plate: ${total - mirrored} as is, ${mirrored} mirrored.`
+      + (total % 2 ? " The extra one is as is." : "");
+  };
+  $("#minus").onclick = () => { S.copies = Math.max(1, S.copies - 1); $("#copies").textContent = S.copies; mirrorNote(); };
+  $("#plus").onclick = () => { S.copies = Math.min(50, S.copies + 1); $("#copies").textContent = S.copies; mirrorNote(); };
+  $("#o_mirror").onchange = mirrorNote;
+  mirrorNote();
   el.querySelectorAll("#machines .chip").forEach((b) => b.onclick = () => {
     S.machine = b.dataset.name; S.tempEdit = {}; S.plate = null; renderSlice();
   });
@@ -614,8 +637,12 @@ function jobCard(job) {
       <a class="small" href="/api/jobs/${job.id}/log" target="_blank">Show the slicer's log</a></div>`;
   }
   const st = job.stats || {};
-  const fitNote = st.objects && st.objects < job.copies
-    ? `<p class="warn">${job.copies} asked, ${st.objects} fit on the plate.</p>` : "";
+  const asked = job.parts || job.copies;
+  const fitNote = st.objects && st.objects < asked
+    ? `<p class="warn">${asked} asked, ${st.objects} fit on the plate.</p>` : "";
+  const mirrorInfo = job.mirror
+    ? `<p class="muted small">${job.mirror.as_is} as is and ${job.mirror.mirrored} mirrored (${
+        { x: "left/right", y: "front/back", z: "upside down" }[job.mirror.axis] || job.mirror.axis}).</p>` : "";
   const spoolNote = job.spool_enough === false
     ? `<p class="warn">That spool has ${job.spool.left_g} g left, and this needs ${fmtG(st.grams)}.</p>` : "";
   const warnBox = (job.warnings || []).length
@@ -654,7 +681,7 @@ function jobCard(job) {
         <div class="stat"><b>${st.objects ?? job.copies}</b><span>on the plate</span></div>
         <div class="stat"><b>${fmtMoney(job.cost)}</b><span>cost</span></div>
       </div>
-      ${fixedNote}${fitNote}${spoolNote}${warnBox}${actions}
+      ${fixedNote}${mirrorInfo}${fitNote}${spoolNote}${warnBox}${actions}
     </div>`;
 }
 
