@@ -5,9 +5,9 @@ Anycubic Slicer Next profiles. Upload an STL, pick how many copies and which
 profile, tap **Slice**, and download the G-code (or send it to the printer).
 No PC needed.
 
-> **Status: v0.1, first test build.** The web app is tested against a stand-in
-> slicer; the first runs on a real Pi with OrcaSlicer are happening now. See
-> [Known gaps](#known-gaps).
+> **Status: 0.3.** In daily use on an Anycubic Kobra S1 (Rinkhals firmware).
+> Other printers are new: see [Other printers](#other-printers) for what has
+> and hasn't been tested, and [Known gaps](#known-gaps).
 
 ## Features
 
@@ -30,7 +30,10 @@ No PC needed.
     and you see the cost and whether the spool has enough left.
   - **SpoolTag / ACE**: spools loaded in an Anycubic ACE are listed first with
     their slot.
-  - **Printer (Moonraker)**: Send to printer, or Send and print.
+  - **Printer (Moonraker)**: Send to printer, or Send and print, on any printer
+    with Moonraker (Klipper printers, or Rinkhals on an Anycubic).
+  - **Anycubic Kobra S1 extras** (one switch in Settings): ACE slot picker and
+    dryer, leveling and flow calibration before a print.
   - **Password** for the page.
 - Works over **Tailscale** too.
 
@@ -153,6 +156,8 @@ Rinkhals, the printer already does that while printing.
 | `PORT` | Web page port (default 8090) |
 | `SPOOLMAN_URL` | Spoolman, e.g. `http://localhost:7912` (optional) |
 | `MOONRAKER_URL` | Printer's Moonraker, e.g. `http://192.168.1.20:7125` (optional) |
+| `MOONRAKER_API_KEY` | Moonraker API key, if your printer asks for one (optional) |
+| `KOBRA_S1` | `1` turns on the Anycubic Kobra S1 extras, `0` turns them off |
 | `APP_PASSWORD` | Page password (optional) |
 | `SLICER_CPUS`, `SLICER_MEM` | Limits for the slicer container |
 | `ORCA_VERSION` | OrcaSlicer release to build with (`latest` works too) |
@@ -160,6 +165,53 @@ Rinkhals, the printer already does that while printing.
 
 The Spoolman, printer and password settings can also be changed on the
 Settings page.
+
+## Other printers
+
+Pi Slicer slices with OrcaSlicer, so it can slice for any printer OrcaSlicer
+has a profile for, or one you export from OrcaSlicer yourself. Downloading the
+G-code works with no printer connected at all.
+
+**What it needs**
+
+- A printer profile: pick it on the Profiles tab under *Add a printer from
+  OrcaSlicer's list* (brand, then printer). That adds OrcaSlicer's own print
+  profiles for it and generic filaments. The bed size, start G-code and
+  everything else come from that profile. The first time, the Pi downloads the
+  profiles from OrcaSlicer on GitHub, for the same OrcaSlicer release the Pi
+  runs, so it needs internet then. Or upload your own presets exported from
+  OrcaSlicer (*File > Export > Export preset bundle*); presets that build on
+  OrcaSlicer's built-in ones find their parents the same way.
+- For *Send to printer* and *Send and print*: Moonraker, which most Klipper
+  printers run (Qidi, Sovol's Klipper models, Voron, InfiMech TX). Enter its address in Settings, usually `http://<printer>:7125`,
+  plus an API key only if your Moonraker asks for one. Send uploads the file to
+  the printer's gcodes folder; Send and print also starts it.
+
+**Settings**
+
+Leave **Anycubic Kobra S1 compatibility** off. It's off on a new install.
+Everything else on the Slice page (presets, plate, temperatures, fuzzy skin,
+custom settings) works on any printer. The bed plate list is OrcaSlicer's; on a
+printer with one bed type, the filament's temperature for that plate is used.
+
+**What has been tested**
+
+| | Status |
+|---|---|
+| Anycubic Kobra S1 (Rinkhals) | Used daily, printing from the phone |
+| Voron 2.4 350, Qidi X-Plus 3, Sovol SV08, InfiMech TX | OrcaSlicer 2.5.4's own profiles added from the list and sliced with the real OrcaSlicer in testing. **Not yet printed**, and Send to printer not yet tried on them |
+| InfiMech MX / MX Pro | Not in OrcaSlicer 2.5.4's list. They're tool changers; Pi Slicer slices with one filament, so a print would use one tool |
+
+**Reporting a problem**
+
+Open an issue on GitHub with your printer, the Pi Slicer and OrcaSlicer
+versions (bottom of the Settings page), what you did, and the slice log (the
+*Log* link on a failed job). Leave out passwords and addresses.
+
+## Anycubic Kobra S1 extras
+
+The next four parts need **Anycubic Kobra S1 compatibility** turned on in
+Settings. With it off, none of them shows and nothing of theirs is sent.
 
 ## Level the bed first (Rinkhals printers)
 
@@ -202,9 +254,9 @@ SSH and no printer changes. The ACE Pro is capped at 55 °C, other units at
 
 ## Known gaps
 
-- Not yet run against real OrcaSlicer on a Pi: the exact names of a few setting
-  overrides (infill, brim) and the G-code file name Orca writes are being
-  checked on the first runs.
+- OrcaSlicer 2.5 ships its built-in profiles in a packed format Pi Slicer
+  can't read, so they come from OrcaSlicer's published JSON on GitHub instead
+  (app/orca_library.py). Adding a printer from the list needs internet once.
 - OrcaSlicer's command line never writes the plate thumbnail, so Pi Slicer draws
   it itself from the toolpaths (app/thumbnail.py) at the sizes the printer
   profile's "thumbnails" setting asks for. It's a drawing of the toolpaths, not

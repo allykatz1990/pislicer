@@ -40,12 +40,16 @@ from fastapi.staticfiles import StaticFiles
 from . import ace, addons, config, jobs, presets, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.2.9"
+VERSION = "0.3.0"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
     """On startup: make the data folders and start the slice worker."""
     config.ensure_dirs()
+    try:
+        config.init_kobra_s1(existing_install=bool(profiles.load_library().get("machine")))
+    except Exception as e:      # noqa: BLE001
+        print(f"Kobra S1 setting not decided: {e}")
     jobs.start()
     # Profiles stored by older versions may carry fixable problems (a "from"
     # field OrcaSlicer refuses, or settings it refuses, which test slices now
@@ -173,6 +177,10 @@ def get_settings():
 async def set_settings(request: Request):
     body = await request.json()
     changes = {k: body[k] for k in ("spoolman_url", "moonraker_url") if k in body}
+    if "kobra_s1" in body:
+        changes["kobra_s1"] = "1" if body["kobra_s1"] else "0"
+    if body.get("moonraker_api_key_new") is not None:
+        changes["moonraker_api_key"] = body["moonraker_api_key_new"]
     if body.get("app_password_new") is not None:
         changes["app_password"] = body["app_password_new"]
     if body.get("printer_ssh_password_new") is not None:
@@ -304,6 +312,10 @@ def download(job_id: str):
 async def send(job_id: str, request: Request):
     body = await request.json() if request.headers.get("content-length") not in (None, "0") else {}
     lan = None
+    if not config.kobra_s1():
+        # Kobra S1 compatibility off: a plain Moonraker upload (and start).
+        # The ACE slot, drying, leveling and flow calibration are never sent.
+        body = {"start": body.get("start")}
     try:
         path = jobs.gcode_path(job_id)
         level = body.get("level")
@@ -402,9 +414,15 @@ def _dry_during(job: dict) -> dict:
     return {**ace.start_drying(b["id"], temp, minutes, b.get("model_id")), "material": material or None}
 
 
+def _need_kobra():
+    if not config.kobra_s1():
+        raise HTTPException(404, "Anycubic Kobra S1 compatibility is off (Settings)")
+
+
 @app.get("/api/ace")
 def ace_status():
     """The ACE dryer card: each unit's temperature and dryer state (printer LAN Mode)."""
+    _need_kobra()
     try:
         return {"ok": True, **ace.status()}
     except ace.AceError as e:
@@ -414,6 +432,7 @@ def ace_status():
 @app.post("/api/ace/dry")
 async def ace_dry(request: Request):
     """Start ({box, temp, minutes, model_id}) or stop ({box, stop: true}) drying."""
+    _need_kobra()
     body = await request.json()
     try:
         if body.get("stop"):
@@ -634,17 +653,24 @@ async def forget(request: Request):
 
 
 @app.get("/api/printers/bundled")
-def bundled_printers():
-    return profiles.bundled_printers()
+def bundled_printers(vendor: str = ""):
+    try:
+        return profiles.bundled_printers(vendor)
+    except ValueError as e:
+        raise HTTPException(502, str(e))
 
 
 @app.post("/api/printers/bundled")
 async def add_bundled(request: Request):
     b = await request.json()
+    from starlette.concurrency import run_in_threadpool
     try:
-        return profiles.add_bundled_printer(b.get("name", ""))
+        # Downloads a few dozen small files the first time: off the event loop.
+        report = await run_in_threadpool(profiles.add_bundled_printer, b.get("name", ""), b.get("vendor", ""))
     except ValueError as e:
         raise HTTPException(400, str(e))
+    report["tests"] = _queue_tests(report.get("added", []))   # like an upload
+    return report
 
 
 # ---------------------------------------------------------------------------

@@ -30,6 +30,12 @@ def _cached(key, fn):
     return value
 
 
+def mr_headers() -> dict:
+    """Moonraker's optional API key (Settings), as its X-Api-Key header."""
+    key = config.get("moonraker_api_key")
+    return {"X-Api-Key": key} if key else {}
+
+
 def clear_cache() -> None:
     """Called after the Settings page changes an address."""
     _cache.clear()
@@ -111,7 +117,7 @@ def moonraker_ok(url: str | None = None) -> bool:
     if not url:
         return False
     return bool(_cached(("moonraker", url),
-                        lambda: requests.get(f"{url}/server/info", timeout=TIMEOUT).ok))
+                        lambda: requests.get(f"{url}/server/info", headers=mr_headers(), timeout=TIMEOUT).ok))
 
 
 def loaded_spool_slots() -> dict:
@@ -126,7 +132,7 @@ def loaded_spool_slots() -> dict:
         return {}
 
     def fetch():
-        r = requests.get(f"{url}/printer/objects/query",
+        r = requests.get(f"{url}/printer/objects/query", headers=mr_headers(),
                          params={"mmu": "gate_spool_id"}, timeout=TIMEOUT)
         r.raise_for_status()
         ids = r.json()["result"]["status"]["mmu"].get("gate_spool_id") or []
@@ -218,12 +224,17 @@ def send_to_printer(gcode_path, start: bool = False, level=None, flow=None) -> d
     url = config.get("moonraker_url").rstrip("/")
     if not url:
         raise ValueError("No printer address is set (Settings)")
+    # Leveling and flow calibration go through Rinkhals (Kobra S1 only). With
+    # Kobra S1 compatibility off they're ignored, and a plain upload is sent:
+    # on Klipper printers the profile's start G-code decides those.
+    if not config.kobra_s1():
+        level = flow = None
     if start and level is not None:
         set_leveling(bool(level))
     if start and flow is not None:
         set_flow_calibration(bool(flow))
     with open(gcode_path, "rb") as fh:
-        r = requests.post(f"{url}/server/files/upload",
+        r = requests.post(f"{url}/server/files/upload", headers=mr_headers(),
                           files={"file": (gcode_path.name, fh, "application/octet-stream")},
                           data={"root": "gcodes", "print": "true" if start else "false"},
                           timeout=120)
@@ -242,4 +253,5 @@ def features() -> dict:
         "spoolman": {"configured": sm_set, "ok": sm},
         "printer": {"configured": mr_set, "ok": mr},
         "password": bool(config.get("app_password")),
+        "kobra_s1": config.kobra_s1(),
     }

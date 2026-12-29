@@ -216,7 +216,7 @@ function renderSlice() {
         ${S.spools.slice(0, 40).map((s) => `
           <button class="chip ${s.id === S.spoolId ? "on" : ""}" data-id="${s.id}">
             <span class="swatch" style="background:#${esc(s.color || "888")}"></span>${esc(s.vendor)} ${esc(s.material)} ${esc(s.name)}
-            ${s.ace_slot ? `<span class="pill">ACE ${s.ace_slot}</span>` : ""}
+            ${s.ace_slot ? `<span class="pill">${S.features.kobra_s1 ? "ACE" : "Slot"} ${s.ace_slot}</span>` : ""}
             <small>${s.left_g} g left${s.orca_profile ? "" : " · uses your " + esc(s.material) + " profile"}</small>
           </button>`).join("")}
         <button class="chip ${S.spoolId == null ? "on" : ""}" data-id="">No spool<small>pick a filament profile</small></button>
@@ -627,14 +627,14 @@ function jobCard(job) {
        <button class="btn primary big" data-act="release">Keep it anyway</button>`
     : `<a class="btn primary big" style="display:block;text-align:center;text-decoration:none" href="/api/jobs/${job.id}/download" download="${esc(job.gcode)}">Download G-code</a>
        ${canShare ? `<button class="btn big" data-act="share">Save to…</button>` : ""}
-       ${S.features.printer.ok ? `
+       ${S.features.printer.ok ? `${S.features.kobra_s1 ? `
          <div data-slots class="small muted">Reading the ACE slots…</div>
          <label class="small"><input type="checkbox" data-level ${localStorage.getItem("ps_level") === "1" ? "checked" : ""}>
            Level the bed first (for Send and print)</label>
          <label class="small"><input type="checkbox" data-flow ${localStorage.getItem("ps_flow") === "1" ? "checked" : ""}>
            Flow calibration first (the printer's own, before the print)</label>
          <label class="small"><input type="checkbox" data-dry ${localStorage.getItem("ps_dry") === "1" ? "checked" : ""}>
-           Dry the filament while it prints (ACE dryer, for the print's length)</label>
+           Dry the filament while it prints (ACE dryer, for the print's length)</label>` : ""}
          <div class="row"><button class="btn" style="flex:1" data-act="send">Send to printer</button>
          <button class="btn" style="flex:1" data-act="print">Send and print</button></div>` : ""}`;
   const fixedNote = (job.auto_fixed || []).length
@@ -692,7 +692,8 @@ function chosenSlot(box) {
 }
 
 function wireJobCard(job, box) {
-  if (job.status === "done" && S.features.printer.ok) loadSlots(job, box);
+  // The ACE slot picker is a Kobra S1 part (Settings > Kobra S1 compatibility).
+  if (job.status === "done" && S.features.printer.ok && S.features.kobra_s1) loadSlots(job, box);
   box.querySelectorAll("[data-act]").forEach((b) => b.onclick = async () => {
     const act = b.dataset.act;
     try {
@@ -724,12 +725,15 @@ function wireJobCard(job, box) {
         const extras = [level ? "leveling the bed first" : "without leveling", flow ? "running flow calibration" : "",
                         dry ? "drying the filament as it prints" : ""]
           .filter(Boolean).join(", ");
-        if (!confirm(`Send this to the printer and start printing now, ${extras}?`)) return;
+        const q = S.features.kobra_s1 ? `Send this to the printer and start printing now, ${extras}?`
+                                      : "Send this to the printer and start printing now?";
+        if (!confirm(q)) return;
         b.disabled = true;
         try {
           const slot = chosenSlot(box);
-          const r = await api(`/jobs/${job.id}/send`, { json: { start: true, level, flow, dry, slot } });
-          let msg = level ? "Sent. The printer levels the bed, then prints" : "Sent. The print is starting";
+          const r = await api(`/jobs/${job.id}/send`, { json: S.features.kobra_s1
+            ? { start: true, level, flow, dry, slot } : { start: true } });
+          let msg = level && S.features.kobra_s1 ? "Sent. The printer levels the bed, then prints" : "Sent. The print is starting";
           msg += r.lan && slot ? ` from ACE slot ${slot.index + 1}.` : ".";
           if (r.dry) msg += ` The ACE is drying at ${r.dry.temp}°C for ${Math.floor(r.dry.minutes / 60)}h ${r.dry.minutes % 60}m.`;
           if (r.dry_error) toast(`${msg} The dryer didn't start: ${r.dry_error}`, true);
@@ -762,7 +766,7 @@ async function renderJobs() {
 // through the Pi (app/ace.py). Shown only when a printer address is set.
 async function renderDryer() {
   const box = $("#dryer");
-  if (!box || !S.features.printer.configured) return;
+  if (!box || !S.features.printer.configured || !S.features.kobra_s1) return;
   box.innerHTML = `<div class="card"><b>ACE dryer</b> <span class="muted small">checking…</span></div>`;
   let r;
   try { r = await api("/ace"); } catch (e) { r = { ok: false, error: e.message, boxes: [] }; }
@@ -864,10 +868,12 @@ async function renderProfiles() {
         asks which printer you have. Order doesn't matter: presets waiting on a parent finish when it arrives.</p>
       <div id="report"></div>
     </div>
-    ${!P.machine.length ? `
-      <div class="card"><b>Or pick your printer from OrcaSlicer's list</b>
-        <input id="printerSearch" placeholder="Search, e.g. Kobra S1">
-        <div id="printerList" class="list small"></div></div>` : ""}
+    <div class="card"><details ${P.machine.length ? "" : "open"}>
+      <summary><b>${P.machine.length ? "Add a printer from OrcaSlicer's list" : "Or pick your printer from OrcaSlicer's list"}</b></summary>
+      <p class="muted small">Adds the printer with OrcaSlicer's own print profiles for it and generic filaments.
+        The first time, the Pi downloads them from OrcaSlicer on GitHub, so it needs internet.</p>
+      <input id="printerSearch" placeholder="Search a brand, e.g. Voron, Qidi, Sovol">
+      <div id="printerList" class="list small"></div></details></div>
     ${P.machine.length > 1 ? `
       <div class="card"><b>Tidy up</b>
         <p class="muted small">Tick the printer(s) you have. Built-in printers you don't tick, and built-in print and
@@ -956,18 +962,50 @@ async function renderProfiles() {
   });
 
   if ($("#printerSearch")) {
-    let all = [];
-    try { all = await api("/printers/bundled"); } catch { all = []; }
-    const draw = () => {
+    // OrcaSlicer 2.5+: pick a brand, then its printer. Older Orca: one list.
+    let all = [], vendor = "";
+    try { all = await api("/printers/bundled"); } catch (e) { all = { error: e.message }; }
+    const add = async (name, v, el) => {
+      el.textContent = `Adding ${name}… (downloading OrcaSlicer's profiles the first time)`;
+      try {
+        const r = await api("/printers/bundled", { json: { name, vendor: v || "" } });
+        const kinds = (k) => r.added.filter((a) => a.kind === k).length;
+        toast(`Added ${name}: ${kinds("process")} print and ${kinds("filament")} filament profiles`);
+        await loadProfiles(); renderProfiles();
+      } catch (e) { toast(e.message, true); draw(); }
+    };
+    const draw = async () => {
       const q = $("#printerSearch").value.toLowerCase();
-      const hits = all.filter((p) => (p.vendor + " " + p.name).toLowerCase().includes(q)).slice(0, 30);
-      $("#printerList").innerHTML = hits.length ? hits.map((p) =>
-        `<div class="item" data-n="${esc(p.name)}">${esc(p.name)} <span class="muted">${esc(p.vendor)}</span></div>`).join("")
-        : `<p class="muted">${all.length ? "No match" : "OrcaSlicer's printer list isn't available"}</p>`;
-      $("#printerList").querySelectorAll(".item").forEach((it) => it.onclick = async () => {
-        try { await api("/printers/bundled", { json: { name: it.dataset.n } }); toast("Printer added"); renderProfiles(); }
-        catch (e) { toast(e.message, true); }
-      });
+      const list = $("#printerList");
+      if (all.error) { list.innerHTML = `<p class="err">${esc(all.error)}</p>`; return; }
+      if (Array.isArray(all)) {                       // older OrcaSlicer: all printers at once
+        const hits = all.filter((p) => (p.vendor + " " + p.name).toLowerCase().includes(q)).slice(0, 30);
+        list.innerHTML = hits.length ? hits.map((p) =>
+          `<div class="item" data-n="${esc(p.name)}">${esc(p.name)} <span class="muted">${esc(p.vendor)}</span></div>`).join("")
+          : `<p class="muted">${all.length ? "No match" : "OrcaSlicer's printer list isn't available"}</p>`;
+        list.querySelectorAll(".item").forEach((it) => it.onclick = () => add(it.dataset.n, "", it));
+        return;
+      }
+      if (!vendor) {                                  // step 1: the brand
+        const hits = all.vendors.filter((v) => v.toLowerCase().includes(q));
+        list.innerHTML = hits.length ? hits.map((v) => `<div class="item" data-v="${esc(v)}">${esc(v)}</div>`).join("")
+          : `<p class="muted">${all.vendors.length ? "No match" : "OrcaSlicer's printer list isn't available"}</p>`;
+        list.querySelectorAll(".item").forEach((it) => it.onclick = () => {
+          vendor = it.dataset.v; $("#printerSearch").value = ""; $("#printerSearch").placeholder = `Search ${vendor} printers`; draw();
+        });
+        return;
+      }
+      list.innerHTML = `<p class="muted">Loading ${esc(vendor)}'s printers…</p>`;
+      let printers = [];
+      try { printers = await api("/printers/bundled?vendor=" + encodeURIComponent(vendor)); }
+      catch (e) { list.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+      const hits = printers.filter((p) => p.name.toLowerCase().includes($("#printerSearch").value.toLowerCase()));
+      list.innerHTML = `<div class="item muted" data-back>← All brands</div>` + (hits.length
+        ? hits.map((p) => `<div class="item" data-n="${esc(p.name)}">${esc(p.name)}</div>`).join("") : `<p class="muted">No match</p>`);
+      list.querySelector("[data-back]").onclick = () => {
+        vendor = ""; $("#printerSearch").value = ""; $("#printerSearch").placeholder = "Search a brand, e.g. Voron, Qidi, Sovol"; draw();
+      };
+      list.querySelectorAll("[data-n]").forEach((it) => it.onclick = () => add(it.dataset.n, vendor, it));
     };
     $("#printerSearch").oninput = draw;
     draw();
@@ -1057,15 +1095,25 @@ async function renderSettings() {
     </div>
     <div class="card">
       <b>Printer (Moonraker)</b> <span class="small">${status(f.printer)}</span>
-      <p class="muted small">Optional. For Send to printer, and for showing which spools are loaded in an ACE (SpoolTag). Rinkhals uses port 7125.</p>
+      <p class="muted small">Optional. For Send to printer on any printer with Moonraker (Klipper printers such as
+        Qidi, Sovol, Voron and InfiMech, or Rinkhals on an Anycubic). Moonraker usually uses port 7125.
+        Leave empty to just download the G-code.</p>
       <div class="row"><input id="mr" placeholder="http://192.168.1.20:7125" value="${esc(s.settings.moonraker_url)}" style="flex:1">
         <button class="btn sm" data-test="moonraker">Test</button></div>
+      <label>Moonraker API key <span class="small muted">${s.settings.moonraker_api_key ? "set" : "none"}</span></label>
+      <input id="mrkey" type="password" placeholder="Only if your Moonraker asks for one">
+      <p class="muted small">Leave empty to keep it. Type a single space to remove it.</p>
     </div>
     <div class="card">
-      <b>Printer SSH password</b> <span class="small muted">${s.settings.printer_ssh_password ? "set" : "Rinkhals standard"}</span>
-      <p class="muted small">Only for "Level the bed first" on a Rinkhals printer. Leave empty to use Rinkhals' standard login.
-        Type a single space to go back to it.</p>
-      <input id="sshpw" type="password" placeholder="Printer SSH password">
+      <label class="row" style="margin:0;color:var(--text)"><input type="checkbox" id="kobra" ${s.settings.kobra_s1 ? "checked" : ""}>
+        <b>Anycubic Kobra S1 compatibility</b></label>
+      <p class="muted small">For a Kobra S1 with Rinkhals: the ACE slot picker and dryer (Anycubic LAN Mode), and
+        "Level the bed first" and flow calibration for Send and print. Leave it off for any other printer.</p>
+      ${s.settings.kobra_s1 ? `
+        <label>Printer SSH password <span class="small muted">${s.settings.printer_ssh_password ? "set" : "Rinkhals standard"}</span></label>
+        <input id="sshpw" type="password" placeholder="Printer SSH password">
+        <p class="muted small">Only for leveling and flow calibration. Leave empty to use Rinkhals' standard login.
+          Type a single space to go back to it.</p>` : ""}
     </div>
     <div class="card">
       <b>Password</b> <span class="small muted">${s.settings.app_password ? "set" : "off"}</span>
@@ -1092,8 +1140,11 @@ async function renderSettings() {
     const body = { spoolman_url: $("#sm").value, moonraker_url: $("#mr").value };
     const pw = $("#pw").value;
     if (pw) body.app_password_new = pw.trim();
-    const sshpw = $("#sshpw").value;
+    const sshpw = $("#sshpw") ? $("#sshpw").value : "";
     if (sshpw) body.printer_ssh_password_new = sshpw.trim();
+    const key = $("#mrkey").value;
+    if (key) body.moonraker_api_key_new = key.trim();
+    body.kobra_s1 = $("#kobra").checked;
     try { await api("/settings", { json: body }); toast("Saved"); await refreshFeatures(); renderSettings(); }
     catch (e) { toast(e.message, true); }
   };

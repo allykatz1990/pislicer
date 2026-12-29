@@ -41,7 +41,8 @@ ORCA = TMP / "orca"
 
 os.environ.update(DATA_DIR=str(TMP / "data"), ORCA_DIR=str(ORCA), ORCA_XVFB="0",
                   SLICE_NICE="0", FAKE_ORCA_LOG=str(TMP / "args.json"),
-                  SPOOLMAN_URL="", MOONRAKER_URL="", APP_PASSWORD="")
+                  SPOOLMAN_URL="", MOONRAKER_URL="", APP_PASSWORD="",
+                  KOBRA_S1="1")     # most tests cover the Kobra S1 extras; see test_kobra_s1_switch_off
 sys.path.insert(0, str(ROOT))
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -598,7 +599,8 @@ def test_level_first_switches_rinkhals_setting_before_printing(monkeypatch):
     monkeypatch.setattr(paramiko, "SSHClient", FakeSSH)
     monkeypatch.setattr(addons.requests, "post", lambda *a, **k: (calls.append(("upload", k["data"]["print"])),
                                                                  type("R", (), {"ok": True, "json": lambda s: {}})())[1])
-    monkeypatch.setattr(_cfg, "get", lambda k: {"moonraker_url": "http://192.168.2.50:7125"}.get(k, ""))
+    monkeypatch.setattr(_cfg, "get", lambda k: {"moonraker_url": "http://192.168.2.50:7125",
+                                                "kobra_s1": "1"}.get(k, ""))
     g = TMP / "lvl.gcode"; g.write_text("G1 X1\n")
     addons.send_to_printer(g, start=True, level=True)
     assert calls[0] == ("connect", "192.168.2.50", "root", "rockchip")
@@ -832,3 +834,54 @@ def test_presets_save_load_and_delete():
     assert client.delete("/api/presets/Boat parts").status_code == 200
     assert client.delete("/api/presets/Boat parts").status_code == 404
     client.delete("/api/presets/Bad")
+
+
+
+def test_kobra_s1_switch_off(monkeypatch):
+    """With Kobra S1 compatibility off: a plain Moonraker send, no ACE, no SSH, no LAN Mode."""
+    from app import addons, ace, config as cfg
+    sent, ssh = {}, []
+    monkeypatch.setattr(addons, "set_print_option", lambda *a, **k: ssh.append(a))
+    monkeypatch.setattr(ace, "start_print", lambda *a, **k: (_ for _ in ()).throw(AssertionError("LAN used")))
+
+    class R:
+        ok, status_code = True, 201
+        def json(self): return {"result": "ok"}
+    def fake_post(url, files=None, data=None, headers=None, timeout=None):
+        sent.update(url=url, data=data, headers=headers)
+        return R()
+    monkeypatch.setattr(addons.requests, "post", fake_post)
+    try:
+        client.post("/api/settings", json={"moonraker_url": "http://printer.test:7125",
+                                           "moonraker_api_key_new": "abc123", "kobra_s1": False})
+        s = client.get("/api/settings").json()
+        assert s["settings"]["kobra_s1"] is False and s["settings"]["moonraker_api_key"] == "set"
+        assert client.get("/api/ace").status_code == 404
+        up = upload_cube()
+        r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                            "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+                                            "filament": "VX Generic PETG"})
+        job = wait_job(r.json()["job"])
+        r = client.post(f"/api/jobs/{job['id']}/send",
+                        json={"start": True, "level": True, "flow": True, "dry": True, "slot": {"index": 1}})
+        assert r.status_code == 200, r.text
+        assert "dry" not in r.json() and "lan" not in r.json()
+        assert sent["data"]["print"] == "true" and sent["headers"] == {"X-Api-Key": "abc123"}
+        assert not ssh
+    finally:
+        client.post("/api/settings", json={"moonraker_url": "", "moonraker_api_key_new": "", "kobra_s1": True})
+        cfg.save({"kobra_s1": "1"})
+
+
+def test_new_install_starts_with_kobra_s1_off(tmp_path, monkeypatch):
+    """Existing installs (with printers) keep the Kobra S1 parts on; new ones start off."""
+    from app import config as cfg
+    monkeypatch.delenv("KOBRA_S1", raising=False)
+    monkeypatch.setattr(cfg, "SETTINGS_FILE", tmp_path / "settings.json")
+    cfg.init_kobra_s1(existing_install=False)
+    assert cfg.kobra_s1() is False
+    (tmp_path / "settings.json").unlink()
+    cfg.init_kobra_s1(existing_install=True)
+    assert cfg.kobra_s1() is True
+    cfg.init_kobra_s1(existing_install=False)      # decided once, never changed again
+    assert cfg.kobra_s1() is True

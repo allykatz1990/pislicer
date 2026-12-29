@@ -158,6 +158,17 @@ def flatten(preset: dict, index: dict, _seen=None) -> dict:
             raise ValueError(f"Presets inherit from each other in a loop at '{parent_name}'")
         parent = index.get(parent_name)
         if parent is None:
+            # OrcaSlicer 2.5 ships its built-in profiles packed, so they aren't
+            # in the index: read the parent from Orca's published JSON instead
+            # (orca_library.py), then remember it for the rest of this upload.
+            from . import orca_library
+            try:
+                parent = orca_library.find(parent_name, preset.get("_vendor"))
+            except ValueError:
+                parent = None
+            if parent is not None:
+                index[parent_name] = parent
+        if parent is None:
             raise ValueError(
                 f"Its parent preset '{parent_name}' wasn't found. Upload the slicer's "
                 f"base profiles too (see docs/profiles.md), then upload this one again.")
@@ -428,8 +439,23 @@ def prune(printers: list, dry_run: bool = True) -> dict:
     return {"removed": counts}
 
 
-def add_bundled_printer(name: str) -> dict:
-    """Copy one of Orca's bundled printer presets into the library (first-run setup)."""
+def add_bundled_printer(name: str, vendor: str = "") -> dict:
+    """
+    Copy one of Orca's built-in printers into the library (first-run setup).
+    With a vendor (OrcaSlicer 2.5 and later, see orca_library.py): the printer,
+    its vendor's print profiles for it and filaments named for it, plus Orca's
+    generic filaments, all in one upload. Without one: the older JSON layout.
+    """
+    if vendor:
+        from . import orca_library
+        items = orca_library.bundle_for_printer(vendor, name)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for i, (kind, data) in enumerate(items):
+                zf.writestr(f"{kind}/{i:03d}.json", json.dumps(data))
+        report = add_upload(f"{name}.zip", buf.getvalue(), replace=True)
+        report["vendor"] = vendor
+        return report
     index = _bundled_index()
     data = index.get(name)
     if not data or classify(data) != "machine":
@@ -438,8 +464,17 @@ def add_bundled_printer(name: str) -> dict:
     return add_upload(f"{name}.json", raw, replace=True)
 
 
-def bundled_printers() -> list:
-    """Orca's bundled printer presets you can pick from, grouped by vendor."""
+def bundled_printers(vendor: str = ""):
+    """
+    Orca's built-in printers. Older Orca: every printer, with its vendor.
+    OrcaSlicer 2.5+: {"vendors": [...]} without a vendor, and that vendor's
+    printers with one (orca_library.py reads them from Orca's published JSON).
+    """
+    if vendor or not any(classify(d) == "machine" for d in _bundled_index().values()):
+        from . import orca_library
+        if not vendor:
+            return {"vendors": orca_library.vendors()}
+        return [{"vendor": vendor, "name": n} for n in orca_library.printers(vendor)]
     out = []
     for name, d in _bundled_index().items():
         if classify(d) == "machine" and str(d.get("instantiation", "true")).lower() != "false":

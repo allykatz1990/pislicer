@@ -63,6 +63,14 @@ _EDITABLE = {
     # the bed first" per print (addons.set_leveling). Empty = Rinkhals' own
     # standard login (root / rockchip).
     "printer_ssh_password": "PRINTER_SSH_PASSWORD",
+    # Optional Moonraker API key, sent as X-Api-Key. Most Klipper printers
+    # trust the home network and don't need one.
+    "moonraker_api_key": "MOONRAKER_API_KEY",
+    # "1" = Anycubic Kobra S1 compatibility: the ACE (slot picker, dryer) over
+    # Anycubic LAN Mode, and leveling / flow calibration through Rinkhals.
+    # "0" = a plain Moonraker printer (Klipper: Qidi, Sovol, Voron, InfiMech...),
+    # and none of those parts are shown or sent. See init_kobra_s1().
+    "kobra_s1": "KOBRA_S1",
 }
 
 _lock = threading.Lock()
@@ -95,7 +103,27 @@ def all_editable() -> dict:
     out = {k: get(k) for k in _EDITABLE}
     out["app_password"] = "set" if out["app_password"] else ""
     out["printer_ssh_password"] = "set" if out["printer_ssh_password"] else ""   # never sent back
+    out["moonraker_api_key"] = "set" if out["moonraker_api_key"] else ""         # never sent back
+    out["kobra_s1"] = kobra_s1()
     return out
+
+
+def kobra_s1() -> bool:
+    """Is Anycubic Kobra S1 compatibility (ACE, LAN Mode, Rinkhals) on?"""
+    return get("kobra_s1").lower() in ("1", "true", "on", "yes")
+
+
+def init_kobra_s1(existing_install: bool) -> None:
+    """
+    Run once at startup. The Kobra S1 switch arrived in 0.3.0; before that the
+    Kobra S1 parts were always on. So an install that already has printer
+    profiles keeps them on, and a new install starts with them off (a plain
+    Moonraker printer). The choice is saved, so this only decides once.
+    The KOBRA_S1 environment variable, if set, wins as usual.
+    """
+    if "kobra_s1" in _saved() or os.getenv("KOBRA_S1"):
+        return
+    save({"kobra_s1": "1" if existing_install else "0"})
 
 
 def save(changes: dict) -> None:
@@ -105,5 +133,5 @@ def save(changes: dict) -> None:
         for k, v in changes.items():
             if k in _EDITABLE:
                 v = (v or "").strip()
-                saved[k] = v if k.endswith("password") else v.rstrip("/")
+                saved[k] = v if k.endswith(("password", "_key")) else v.rstrip("/")
         SETTINGS_FILE.write_text(json.dumps(saved, indent=2))
