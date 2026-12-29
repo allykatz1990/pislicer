@@ -782,3 +782,27 @@ def test_flow_calibration_reaches_the_printer(monkeypatch):
     monkeypatch.setattr(addons.requests, "post", lambda *a, **k: type("R", (), {"ok": True, "json": lambda s: {}})())
     client.post(f"/api/jobs/{job['id']}/send", json={"start": True, "flow": True, "level": True})
     assert props == [("mqtt_print_auto_leveling", True), ("mqtt_print_flow_calibration", True)]
+
+
+def test_custom_settings_can_be_switched_off_and_deleted():
+    """Ticked rows reach the slicer, unticked ones are only kept, and rows save without slicing."""
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                        "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+                                        "filament": "VX Generic PETG",
+                                        "options": {"free_form": {"initial_layer_speed": "30"},
+                                                    "free_form_off": {"seam_position": "rear"}}})
+    assert wait_job(r.json()["job"])["status"] == "done"
+    args = last_args()
+    assert "--initial-layer-speed" in args and "--seam-position" not in args
+    kept = client.get("/api/profiles/options/0.20 @VX S1").json()
+    assert kept["free_form"] == {"initial_layer_speed": "30"}
+    assert kept["free_form_off"] == {"seam_position": "rear"}
+    # Untick one and delete the other, straight from the page (no slice needed).
+    saved = client.post("/api/profiles/options/0.20 @VX S1",
+                        json={"free_form": {}, "free_form_off": {"initial_layer_speed": "30"}}).json()
+    assert "free_form" not in saved and saved["free_form_off"] == {"initial_layer_speed": "30"}
+    # Blocked names are still refused.
+    saved = client.post("/api/profiles/options/0.20 @VX S1",
+                        json={"free_form": {"machine_start_gcode": "M112"}}).json()
+    assert "free_form" not in saved

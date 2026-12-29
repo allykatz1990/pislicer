@@ -716,6 +716,23 @@ def remember_options(process_name: str, options: dict) -> None:
             save_library(lib)
 
 
+def remember_custom(process_name: str, on: dict, off: dict) -> None:
+    """Save just the custom settings (ticked and unticked) for a process profile."""
+    with _lock:
+        lib = load_library()
+        meta = lib.get("process", {}).get(process_name)
+        if meta is None:
+            raise ValueError(f"No process profile called '{process_name}'")
+        opts = dict(meta.get("last_options") or {})
+        for key, rows in (("free_form", on), ("free_form_off", off)):
+            if rows:
+                opts[key] = rows
+            else:
+                opts.pop(key, None)
+        meta["last_options"] = opts
+        save_library(lib)
+
+
 def remembered_options(process_name: str) -> dict:
     return load_library().get("process", {}).get(process_name, {}).get("last_options", {})
 

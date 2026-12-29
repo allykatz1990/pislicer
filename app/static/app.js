@@ -232,8 +232,11 @@ function renderSlice() {
         <label><input type="checkbox" data-opt="strict" ${o.strict ? "checked" : ""}> Strict mode (hold the G-code if the slicer warns)</label>
         <label><input type="checkbox" data-opt="allow_mix_temp" ${o.allow_mix_temp ? "checked" : ""}> Allow mixed temperatures</label>
         <label>Any other setting (Orca name and value)</label>
-        <div id="free">${Object.entries(o.free_form || {}).map(([k, v]) => freeRow(k, v)).join("")}</div>
-        <button class="btn sm" id="addFree">Add a setting</button>
+        <div class="muted small">Untick a setting to keep it without using it.</div>
+        <div id="free">${Object.entries(o.free_form || {}).map(([k, v]) => freeRow(k, v, true)).join("")}${
+          Object.entries(o.free_form_off || {}).map(([k, v]) => freeRow(k, v, false)).join("")}</div>
+        <div class="row"><button class="btn sm" id="addFree">Add a setting</button>
+          <button class="btn sm danger" id="clearFree">Delete all custom settings</button></div>
       </details>
     </div>
 
@@ -271,11 +274,30 @@ function renderSlice() {
   });
   $("#resetOpts").onclick = async (e) => {
     e.preventDefault();
+    // Custom settings are kept unless you say otherwise.
+    const custom = { free_form: S.opts.free_form, free_form_off: S.opts.free_form_off };
+    const hasCustom = Object.keys(custom.free_form || {}).length + Object.keys(custom.free_form_off || {}).length;
+    const dropCustom = hasCustom && confirm("Also delete your custom settings? Cancel keeps them.");
     S.tempEdit = {};
     await api("/profiles/forget-options", { json: { name: S.process } });
-    S.opts = {}; renderSlice(); toast("Options reset to the profile");
+    S.opts = dropCustom || !hasCustom ? {} : custom;
+    if (!dropCustom && hasCustom) await saveCustom();
+    renderSlice(); toast(dropCustom ? "Options and custom settings reset" : "Options reset to the profile; custom settings kept");
   };
-  $("#addFree").onclick = (e) => { e.preventDefault(); $("#free").insertAdjacentHTML("beforeend", freeRow("", "")); };
+  $("#addFree").onclick = (e) => {
+    e.preventDefault();
+    $("#free").insertAdjacentHTML("beforeend", freeRow("", "", true));
+    wireFreeRows();
+  };
+  $("#clearFree").onclick = async (e) => {
+    e.preventDefault();
+    if (!$("#free .free")) return toast("There are no custom settings");
+    if (!confirm("Delete all your custom settings for this print profile?")) return;
+    $("#free").innerHTML = "";
+    await saveCustom();
+    toast("Custom settings deleted");
+  };
+  wireFreeRows();
   $("#go").onclick = startSlice;
   // Fuzzy skin and first layer height are remembered on this phone, across
   // print profiles (fuzzy for the boat parts, smooth for the lanterns).
@@ -322,31 +344,97 @@ function remembered(key, fallback) {
   return v === null ? fallback : v;
 }
 
-function freeRow(k, v) {
-  return `<div class="grid2 free"><input placeholder="setting, e.g. seam_position" value="${esc(k)}">
-          <input placeholder="value" value="${esc(v)}"></div>`;
+// One custom setting: on/off box, Orca setting name, value, delete. A
+// setting that one of the fields above also sets is replaced by that field
+// (the Pi drops it too), and the row says so.
+function freeRow(k, v, on) {
+  return `<div class="free">
+      <div class="row"><input type="checkbox" class="free-on" ${on ? "checked" : ""} aria-label="Use this setting">
+        <input class="free-k" placeholder="setting, e.g. seam_position" value="${esc(k)}" style="flex:1">
+        <input class="free-v" placeholder="value" value="${esc(v)}" style="flex:1">
+        <button class="btn sm danger free-del" aria-label="Delete this setting">✕</button></div>
+      <div class="muted small free-note"></div></div>`;
 }
 
-function readOptions() {
+// Orca setting names that a field on this page sets, for the notes on rows.
+function fieldKeys() {
+  const o = readFieldOptions();
+  const keys = { curr_bed_type: "Bed plate" };
+  if (o.first_layer_height) keys.initial_layer_print_height = "First layer height";
+  if ("fuzzy_skin" in o) {
+    keys.fuzzy_skin = "Fuzzy skin";
+    if (o.fuzzy_skin) { keys.fuzzy_skin_thickness = "Fuzzy thickness"; keys.fuzzy_skin_point_distance = "Fuzzy point distance"; }
+  }
+  if (o.layer_height) keys.layer_height = "Layer height";
+  if ("infill_pct" in o) keys.sparse_infill_density = "Infill";
+  if (o.walls) keys.wall_loops = "Walls";
+  if ("supports" in o) keys.enable_support = "Supports";
+  if ("brim" in o) { keys.brim_type = "Brim"; keys.brim_width = "Brim"; }
+  return keys;
+}
+
+function wireFreeRows() {
+  const update = () => {
+    const keys = fieldKeys();
+    document.querySelectorAll("#free .free").forEach((row) => {
+      const k = row.querySelector(".free-k").value.trim().replace(/-/g, "_");
+      const by = keys[k];
+      row.querySelector(".free-note").textContent = by ? `Not used: the ${by} field above sets this.` : "";
+      row.classList.toggle("off", !row.querySelector(".free-on").checked);
+    });
+  };
+  document.querySelectorAll("#free .free").forEach((row) => {
+    if (row.dataset.wired) return;
+    row.dataset.wired = "1";
+    row.querySelector(".free-del").onclick = async (e) => { e.preventDefault(); row.remove(); await saveCustom(); };
+    row.querySelector(".free-on").onchange = async () => { update(); await saveCustom(); };
+    row.querySelectorAll("input:not([type=checkbox])").forEach((i) => i.addEventListener("change", async () => { update(); await saveCustom(); }));
+  });
+  document.querySelectorAll("[data-opt]").forEach((i) => i.addEventListener("change", update));
+  update();
+}
+
+function readCustom() {
+  const on = {}, off = {};
+  document.querySelectorAll("#free .free").forEach((row) => {
+    const k = row.querySelector(".free-k").value.trim(), v = row.querySelector(".free-v").value.trim();
+    if (k) (row.querySelector(".free-on").checked ? on : off)[k] = v;
+  });
+  return { free_form: on, free_form_off: off };
+}
+
+// Custom settings are saved with the print profile right away, so a delete
+// or an untick sticks without slicing first.
+async function saveCustom() {
+  const c = readCustom();
+  S.opts = { ...S.opts, ...c };
+  try { await api("/profiles/options/" + encodeURIComponent(S.process), { json: c }); }
+  catch (e) { toast(e.message, true); }
+}
+
+function readFieldOptions() {
   // Collect the options the user set; blank means "use the profile".
   const o = {};
   document.querySelectorAll("[data-opt]").forEach((inp) => {
     const key = inp.dataset.opt;
+    if (inp.dataset.kind === "bool") { o[key] = inp.checked; return; }   // on and off are both sent
     if (inp.type === "checkbox") { if (inp.checked) o[key] = true; return; }
     if (inp.dataset.kind === "tri") { if (inp.value !== "") o[key] = inp.value === "1"; return; }
     if (inp.dataset.kind === "plate") { o[key] = inp.value; return; }   // always sent, never left to Orca
-    if (inp.dataset.kind === "bool") { o[key] = inp.checked; return; }   // on and off are both sent
     if (inp.disabled) return;
     // A temperature box still showing the profile's own value isn't an override.
     if (inp.dataset.profile !== undefined && inp.value !== "" && Number(inp.value) === Number(inp.dataset.profile)) return;
     if (inp.value !== "") o[key] = Number(inp.value);
   });
-  const free = {};
-  document.querySelectorAll("#free .free").forEach((row) => {
-    const [k, v] = row.querySelectorAll("input");
-    if (k.value.trim()) free[k.value.trim()] = v.value.trim();
-  });
-  if (Object.keys(free).length) o.free_form = free;
+  return o;
+}
+
+function readOptions() {
+  // Ticked custom settings go to the slicer; unticked ones are only kept.
+  const o = readFieldOptions();
+  const c = readCustom();
+  if (Object.keys(c.free_form).length) o.free_form = c.free_form;
+  if (Object.keys(c.free_form_off).length) o.free_form_off = c.free_form_off;
   return o;
 }
 

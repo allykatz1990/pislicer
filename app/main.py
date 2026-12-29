@@ -40,7 +40,7 @@ from fastapi.staticfiles import StaticFiles
 from . import ace, addons, config, jobs, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.2.7"
+VERSION = "0.2.8"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -588,6 +588,19 @@ async def delete_profile(request: Request):
 
 @app.get("/api/profiles/options/{process_name}")
 def get_remembered(process_name: str):
+    return profiles.remembered_options(process_name)
+
+
+@app.post("/api/profiles/options/{process_name}")
+async def save_custom(process_name: str, request: Request):
+    """Custom settings rows: save the ticked and unticked ones right away."""
+    from . import options as _opts
+    body = await request.json()
+    try:
+        profiles.remember_custom(process_name, _opts.clean_free(body.get("free_form")),
+                                 _opts.clean_free(body.get("free_form_off")))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
     return profiles.remembered_options(process_name)
 
 

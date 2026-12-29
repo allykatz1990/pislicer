@@ -76,14 +76,23 @@ def clean(opts: dict) -> dict:
         o["first_layer_height"] = max(0.05, min(1.0, flh))
     if opts.get("bed_type") in PLATES:
         o["bed_type"] = opts["bed_type"]
+    # Custom settings: free_form is what's ticked (sent to the slicer),
+    # free_form_off is unticked (kept on the page, never sent).
+    for group in ("free_form", "free_form_off"):
+        free = clean_free(opts.get(group))
+        if free:
+            o[group] = free
+    return o
+
+
+def clean_free(rows) -> dict:
+    """Custom settings with safe names only (see _NAME_OK and _BLOCKED)."""
     free = {}
-    for name, value in (opts.get("free_form") or {}).items():
+    for name, value in (rows or {}).items():
         name = str(name).strip().replace("-", "_")
         if _NAME_OK.match(name) and not _BLOCKED.search(name):
             free[name] = str(value).strip()[:200]
-    if free:
-        o["free_form"] = free
-    return o
+    return free
 
 
 def to_args(o: dict) -> list[str]:

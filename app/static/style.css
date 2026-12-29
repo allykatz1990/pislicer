@@ -110,3 +110,8 @@ summary { cursor: pointer; color: var(--accent); padding: 8px 0; }
 .gv-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
 
 .grid2 .span2 { grid-column: 1 / -1; }
+
+/* Custom settings rows (Advanced) */
+.free { margin: 6px 0; }
+.free .row { gap: 6px; align-items: center; }
+.free.off input:not([type=checkbox]) { opacity: 0.45; }
