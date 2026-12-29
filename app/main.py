@@ -37,10 +37,10 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ace, addons, config, jobs, profiles, slicer
+from . import ace, addons, config, jobs, presets, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.2.8"
+VERSION = "0.2.9"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -602,6 +602,28 @@ async def save_custom(process_name: str, request: Request):
     except ValueError as e:
         raise HTTPException(404, str(e))
     return profiles.remembered_options(process_name)
+
+
+# --- Presets: saved Slice-page settings (see presets.py) ---
+@app.get("/api/presets")
+def get_presets():
+    return presets.list_presets()
+
+
+@app.post("/api/presets")
+async def save_preset(request: Request):
+    b = await request.json()
+    try:
+        return presets.save_preset(b.get("name", ""), b)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/presets/{name}")
+def delete_preset(name: str):
+    if not presets.delete_preset(name):
+        raise HTTPException(404, "No preset with that name")
+    return {"ok": True}
 
 
 @app.post("/api/profiles/forget-options")

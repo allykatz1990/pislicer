@@ -806,3 +806,29 @@ def test_custom_settings_can_be_switched_off_and_deleted():
     saved = client.post("/api/profiles/options/0.20 @VX S1",
                         json={"free_form": {"machine_start_gcode": "M112"}}).json()
     assert "free_form" not in saved
+
+
+def test_presets_save_load_and_delete():
+    """A preset keeps the profiles, copies and every option, custom settings on and off included."""
+    body = {"name": "Boat parts", "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+            "filament": "VX Generic PETG", "spool": None, "copies": 3,
+            "options": {"fuzzy_skin": True, "fuzzy_thickness": 0.3, "fuzzy_point_distance": 0.8,
+                        "first_layer_height": 0.3, "bed_type": "Textured PEI Plate", "bed_temp": 75,
+                        "free_form": {"initial_layer_speed": "30"},
+                        "free_form_off": {"seam_position": "rear"}}}
+    r = client.post("/api/presets", json=body)
+    assert r.status_code == 200
+    got = {p["name"]: p for p in client.get("/api/presets").json()}["Boat parts"]
+    assert got["copies"] == 3 and got["process"] == "0.20 @VX S1"
+    assert got["options"]["free_form_off"] == {"seam_position": "rear"}
+    assert got["options"]["fuzzy_point_distance"] == 0.8 and got["options"]["bed_temp"] == 75
+    # Saving again under the same name replaces it.
+    client.post("/api/presets", json=dict(body, copies=1))
+    assert [p["copies"] for p in client.get("/api/presets").json() if p["name"] == "Boat parts"] == [1]
+    # Blocked custom settings never get into a preset.
+    bad = dict(body, name="Bad", options={"free_form": {"machine_start_gcode": "M112"}})
+    assert "free_form" not in client.post("/api/presets", json=bad).json()["options"]
+    assert client.post("/api/presets", json=dict(body, name=" ")).status_code == 400
+    assert client.delete("/api/presets/Boat parts").status_code == 200
+    assert client.delete("/api/presets/Boat parts").status_code == 404
+    client.delete("/api/presets/Bad")

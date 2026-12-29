@@ -105,6 +105,15 @@ Actions are signed with your own key if you add the signing secrets listed in
 `.github/workflows/android.yml`; otherwise with a debug key, which means a new
 version may need the old app uninstalled first.
 
+## Presets
+
+"Save current settings" at the top of the Slice page saves the printer, print
+profile, filament (or Spoolman spool), copies and every option under a name:
+bed plate, changed temperatures, fuzzy skin, first layer height and the custom
+settings with their on/off state. Tap a preset to load it, or its cross to
+delete it. Presets are kept on the Pi (`presets.json` in the data folder), so
+they show in every browser and in the Android app.
+
 ## Running on a Pi that does other things
 
 The container is limited to some CPU cores and memory (`SLICER_CPUS`,

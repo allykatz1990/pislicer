@@ -13,7 +13,9 @@ h2 { font-size: 17px; margin: 18px 4px 8px; color: var(--muted); font-weight: 60
 a { color: var(--accent); }
 
 .top { display: flex; align-items: center; justify-content: space-between;
-  padding: 14px 16px calc(10px); position: sticky; top: 0; background: var(--bg); z-index: 5;
+  /* Clear the phone's status bar: env() where the browser reports it, else the
+     --top-gap that app.js sets inside the Android app (see statusBarGap). */
+  padding: calc(14px + max(env(safe-area-inset-top, 0px), var(--top-gap, 0px))) 16px 10px; position: sticky; top: 0; background: var(--bg); z-index: 5;
   border-bottom: 1px solid var(--line); }
 .dots { display: flex; gap: 10px; font-size: 13px; color: var(--muted); }
 .dot { display: inline-flex; align-items: center; gap: 5px; }
@@ -41,7 +43,13 @@ label { display: block; font-size: 14px; color: var(--muted); margin: 10px 0 4px
 input, select { width: 100%; font-size: 16px; padding: 12px; border-radius: 10px;
   border: 1px solid var(--line); background: #111; color: var(--text); }
 input[type=checkbox] { width: 22px; height: 22px; vertical-align: middle; }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; align-items: end; }
+/* Two fields side by side: if one label wraps to two lines, both boxes still
+   line up along the bottom instead of one being pushed down. */
+.grid2 > label { display: flex; flex-direction: column; justify-content: flex-end; min-width: 0; }
+.grid2 > label > input, .grid2 > label > select { margin-top: 4px; }
+.grid2 > label.span2 { display: block; }
+.grid2 [hidden] { display: none !important; }
 
 .btn { background: #2a2a2e; color: var(--text); border: 1px solid var(--line);
   border-radius: 12px; padding: 12px 16px; font-size: 16px; cursor: pointer; }
@@ -115,3 +123,9 @@ summary { cursor: pointer; color: var(--accent); padding: 8px 0; }
 .free { margin: 6px 0; }
 .free .row { gap: 6px; align-items: center; }
 .free.off input:not([type=checkbox]) { opacity: 0.45; }
+
+/* Preset chips on the Slice page: tap the name to load, the cross to delete. */
+.chip.preset { display: inline-flex; align-items: center; padding: 0; }
+.chip.preset button { background: none; border: 0; color: inherit; font: inherit; }
+.preset-load { padding: 10px 6px 10px 14px; }
+.preset-del { padding: 10px 12px 10px 6px; color: var(--muted) !important; }

@@ -48,8 +48,30 @@ const S = {
   copies: 1,
   machine: null, process: null, filament: null, spoolId: null,
   opts: {},              // current slice options (see options.py for names)
+  presets: [],           // saved presets from /api/presets
+  presetName: null,      // the preset last loaded or saved, highlighted
   pollTimer: null,
 };
+
+// ---------- room for the phone's status bar ----------
+// The Android app draws under the status bar (Android 15 makes apps do that).
+// style.css pads the top bar by env(safe-area-inset-top), which browsers and
+// newer Android WebViews report. Older WebViews report 0 there, so inside the
+// Android app on Android 15 or later we fall back to a fixed gap that clears
+// a typical status bar. A later app version can pad the view itself and tell
+// the page so through PiSlicerNative.handlesInsets(), which turns this off.
+(function statusBarGap() {
+  const nat = window.PiSlicerNative;
+  if (!nat || (typeof nat.handlesInsets === "function" && nat.handlesInsets())) return;
+  const m = /Android (\d+)/.exec(navigator.userAgent);
+  if (!m || Number(m[1]) < 15) return;
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:fixed;top:0;height:0;padding-top:env(safe-area-inset-top)";
+  document.body.appendChild(probe);
+  const inset = parseFloat(getComputedStyle(probe).paddingTop) || 0;
+  probe.remove();
+  if (inset === 0) document.documentElement.style.setProperty("--top-gap", "40px");
+})();
 
 // ---------- tabs ----------
 document.querySelectorAll(".bottom button").forEach((b) => {
@@ -65,7 +87,7 @@ function showTab(name) {
 async function boot() {
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
   await refreshFeatures();
-  await loadProfiles();
+  await Promise.all([loadProfiles(), loadPresets()]);
   // Opened from Android's Share sheet: /?upload=<id>
   const shared = new URLSearchParams(location.search).get("upload");
   if (shared) {
@@ -160,6 +182,17 @@ function renderSlice() {
     </label>
 
     <div class="card">
+      <div class="row between"><b>Presets</b>
+        <button class="btn sm" id="savePreset">Save current settings</button></div>
+      ${S.presets.length ? `<div class="chips" id="presets" style="margin-top:8px">${S.presets.map((p) => `
+        <span class="chip preset ${p.name === S.presetName ? "on" : ""}">
+          <button class="preset-load" data-name="${esc(p.name)}">${esc(p.name)}</button>
+          <button class="preset-del" data-name="${esc(p.name)}" aria-label="Delete preset ${esc(p.name)}">✕</button>
+        </span>`).join("")}</div>`
+        : `<div class="muted small">Save the printer, profiles and every option below under a name, then load them again with one tap.</div>`}
+    </div>
+
+    <div class="card">
       <div class="row between">
         <div><b>Copies</b><div class="muted small">on one plate</div></div>
         <div class="stepper">
@@ -210,10 +243,12 @@ function renderSlice() {
           data-opt="first_layer_height" data-remember="ps_flh" value="${esc(remembered("ps_flh", "0.3"))}"></label>
         <label class="span2"><input type="checkbox" id="o_fuzzy" data-opt="fuzzy_skin" data-kind="bool"
           data-remember="ps_fuzzy" ${remembered("ps_fuzzy", "1") === "1" ? "checked" : ""}> Fuzzy skin (outer walls)</label>
-        <label>Fuzzy thickness (mm)<input type="number" inputmode="decimal" step="0.05" id="o_fz_t"
-          data-opt="fuzzy_thickness" data-remember="ps_fz_t" value="${esc(remembered("ps_fz_t", "0.3"))}"></label>
-        <label>Fuzzy point distance (mm)<input type="number" inputmode="decimal" step="0.05" id="o_fz_d"
-          data-opt="fuzzy_point_distance" data-remember="ps_fz_d" value="${esc(remembered("ps_fz_d", "0.8"))}"></label>
+        <div class="span2 grid2" id="fuzzyBox">
+          <label>Fuzzy thickness (mm)<input type="number" inputmode="decimal" step="0.05" id="o_fz_t"
+            data-opt="fuzzy_thickness" data-remember="ps_fz_t" value="${esc(remembered("ps_fz_t", "0.3"))}"></label>
+          <label>Point distance (mm)<input type="number" inputmode="decimal" step="0.05" id="o_fz_d"
+            data-opt="fuzzy_point_distance" data-remember="ps_fz_d" value="${esc(remembered("ps_fz_d", "0.8"))}"></label>
+        </div>
         <label>Bed plate<select id="t_plate" data-opt="bed_type" data-kind="plate">
           <option value="Textured PEI Plate">Textured PEI</option>
           <option value="High Temp Plate">Smooth PEI</option>
@@ -298,10 +333,17 @@ function renderSlice() {
     toast("Custom settings deleted");
   };
   wireFreeRows();
+  wirePresets();
   $("#go").onclick = startSlice;
   // Fuzzy skin and first layer height are remembered on this phone, across
   // print profiles (fuzzy for the boat parts, smooth for the lanterns).
-  const fuzzyFields = () => { ["#o_fz_t", "#o_fz_d"].forEach((q) => { $(q).disabled = !$("#o_fuzzy").checked; }); };
+  // The fuzzy thickness and point distance boxes only show while Fuzzy skin
+  // is ticked. Hiding them keeps what you typed; disabled boxes aren't sent.
+  const fuzzyFields = () => {
+    const on = $("#o_fuzzy").checked;
+    $("#fuzzyBox").hidden = !on;
+    ["#o_fz_t", "#o_fz_d"].forEach((q) => { $(q).disabled = !on; });
+  };
   el.querySelectorAll("[data-remember]").forEach((inp) => inp.addEventListener("change", () => {
     localStorage.setItem(inp.dataset.remember, inp.type === "checkbox" ? (inp.checked ? "1" : "0") : inp.value);
     fuzzyFields();
@@ -337,6 +379,85 @@ async function loadTemps() {
   $("#tempNote").textContent = t.filament
     ? `Temperatures from the "${t.filament}" profile. If you change one, the first layer keeps the profile's difference.${hint}`
     : "Pick a filament to see its temperatures.";
+}
+
+// =====================================================================
+// Presets: named sets of Slice-page settings, kept on the Pi (presets.py)
+// =====================================================================
+// A preset holds the printer, print profile, filament or spool, copies and
+// every option (custom settings with their on/off state, the bed plate,
+// changed temperatures, fuzzy skin, first layer height).
+async function loadPresets() {
+  try { S.presets = await api("/presets"); } catch { S.presets = []; }
+}
+
+function wirePresets() {
+  $("#savePreset").onclick = async () => {
+    const name = (prompt("Name this preset", S.presetName || "") || "").trim();
+    if (!name) return;
+    if (S.presets.some((p) => p.name === name) && !confirm(`Replace the preset "${name}"?`)) return;
+    const opts = readOptions();
+    // Fields that are hidden or match the profile aren't in readOptions;
+    // keep the fuzzy values anyway so they come back when fuzzy is ticked.
+    ["ps_fz_t:fuzzy_thickness", "ps_fz_d:fuzzy_point_distance"].forEach((pair) => {
+      const [k, o] = pair.split(":");
+      if (opts[o] === undefined && localStorage.getItem(k) !== null) opts[o] = Number(localStorage.getItem(k));
+    });
+    try {
+      await api("/presets", { json: { name, machine: S.machine, process: S.process,
+        filament: S.filament, spool: S.spoolId, copies: S.copies, options: opts } });
+      S.presetName = name;
+      await loadPresets(); renderSlice(); toast(`Saved "${name}"`);
+    } catch (e) { toast(e.message, true); }
+  };
+  document.querySelectorAll(".preset-load").forEach((b) => b.onclick = () => applyPreset(b.dataset.name));
+  document.querySelectorAll(".preset-del").forEach((b) => b.onclick = async () => {
+    const name = b.dataset.name;
+    if (!confirm(`Delete the preset "${name}"?`)) return;
+    try {
+      await api("/presets/" + encodeURIComponent(name), { method: "DELETE" });
+      if (S.presetName === name) S.presetName = null;
+      await loadPresets(); renderSlice(); toast(`Deleted "${name}"`);
+    } catch (e) { toast(e.message, true); }
+  });
+}
+
+async function applyPreset(name) {
+  const p = S.presets.find((x) => x.name === name);
+  if (!p) return;
+  const P = S.profiles, missing = [];
+  const has = (kind, n) => n && P[kind].some((x) => x.name === n);
+  if (has("machine", p.machine)) S.machine = p.machine; else if (p.machine) missing.push("printer");
+  if (has("process", p.process)) S.process = p.process; else if (p.process) missing.push("print profile");
+  if (p.spool != null && S.spools.some((x) => x.id === p.spool)) { S.spoolId = p.spool; }
+  else {
+    S.spoolId = null;
+    if (has("filament", p.filament)) S.filament = p.filament; else if (p.filament) missing.push("filament");
+  }
+  S.copies = p.copies || 1;
+  const o = { ...(p.options || {}) };
+  // These four are remembered on the phone rather than per profile.
+  const mem = { first_layer_height: "ps_flh", fuzzy_thickness: "ps_fz_t", fuzzy_point_distance: "ps_fz_d" };
+  for (const [k, key] of Object.entries(mem)) if (o[k] !== undefined) localStorage.setItem(key, String(o[k]));
+  if (o.fuzzy_skin !== undefined) localStorage.setItem("ps_fuzzy", o.fuzzy_skin ? "1" : "0");
+  // Temperatures and plate: a preset's changed temperature shows in its box.
+  S.tempEdit = {};
+  if (o.nozzle_temp !== undefined) S.tempEdit.nozzle = String(o.nozzle_temp);
+  if (o.bed_temp !== undefined) S.tempEdit.bed = String(o.bed_temp);
+  S.plate = o.bed_type || null;
+  S.opts = o;
+  S.presetName = name;
+  // The custom settings belong to the print profile on the Pi: save them there
+  // too, so they're still on the page after the next profile switch.
+  if (S.process) await saveCustomFor(S.process, o.free_form || {}, o.free_form_off || {});
+  renderSlice();
+  toast(missing.length ? `Loaded "${name}", but its ${missing.join(", ")} isn't on the Pi any more`
+                       : `Loaded "${name}"`, missing.length > 0);
+}
+
+async function saveCustomFor(process, on, off) {
+  try { await api("/profiles/options/" + encodeURIComponent(process), { json: { free_form: on, free_form_off: off } }); }
+  catch { /* the page still has them; they're saved again on the next slice */ }
 }
 
 function remembered(key, fallback) {
