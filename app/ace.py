@@ -269,7 +269,7 @@ def _rgb(hex6: str) -> list:
 
 
 def start_print(url: str, md5: str, size: int, filename: str, slot: dict, paint_color: str,
-                level: bool) -> dict:
+                level: bool, flow: bool = False) -> dict:
     """
     Start a print through LAN Mode, feeding it from one ACE slot. The printer
     downloads the file from `url` itself (plain HTTP on your network), then
@@ -281,6 +281,13 @@ def start_print(url: str, md5: str, size: int, filename: str, slot: dict, paint_
     task = {"ai_detect": 0, "camera_timelapse": 0}
     if level:
         task["auto_leveling"] = 1                  # confirmed on a Kobra S1 (protocol notes 7.3)
+    if flow:
+        # The printer's own flow calibration before the print. The same
+        # task_settings key Rinkhals sends for this (kobra.py, mqtt_print_file)
+        # and one the protocol notes list from Anycubic's slicer; not yet
+        # confirmed on a printer over LAN Mode. If the printer refuses it,
+        # _check() reports that and the print doesn't start.
+        task["flow_calibration"] = 1
     data = {"taskid": "-1", "url": url, "md5": md5, "filesize": int(size), "filename": filename,
             "filepath": "/", "filetype": 0, "project_type": 1, "file_key": "", "file_name": "",
             "task_settings": task,
@@ -290,4 +297,4 @@ def start_print(url: str, md5: str, size: int, filename: str, slot: dict, paint_
                 "material_type": slot.get("type") or "PLA"}]}}
     reply = _request("print", "start", data)
     _check(reply)
-    return {"state": reply.get("state"), "slot": int(slot["index"]), "level": level}
+    return {"state": reply.get("state"), "slot": int(slot["index"]), "level": level, "flow": flow}

@@ -728,3 +728,57 @@ def test_send_and_print_with_ace_slot_uses_lan_mode(monkeypatch):
                                                        "ams_color": [255, 0, 0], "material_type": "PETG"}
     assert sent["fetched"] == (200, d["filesize"])
     assert client.get(d["url"].split("192.168.2.10:8090", 1)[1] + "x").status_code == 404
+
+
+def test_fuzzy_skin_and_first_layer_fields(monkeypatch):
+    """Both switch positions, real slices through the (fake) slicer, and no clash with Advanced."""
+    def slice_with(opts):
+        up = upload_cube()
+        r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                            "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+                                            "filament": "VX Generic PETG", "options": opts})
+        assert wait_job(r.json()["job"])["status"] == "done"
+        return last_args()
+
+    def val(args, flag):
+        assert args.count(flag) == 1, (flag, args)
+        return args[args.index(flag) + 1]
+
+    on = slice_with({"fuzzy_skin": True, "fuzzy_thickness": 0.3, "fuzzy_point_distance": 0.8,
+                     "first_layer_height": 0.3,
+                     # left over in Advanced: the fields win, and nothing is sent twice
+                     "free_form": {"fuzzy_skin": "all", "initial_layer_print_height": "0.2",
+                                   "initial_layer_speed": "30"}})
+    assert val(on, "--fuzzy-skin") == "external"
+    assert val(on, "--fuzzy-skin-thickness") == "0.3"
+    assert val(on, "--fuzzy-skin-point-distance") == "0.8"
+    assert val(on, "--initial-layer-print-height") == "0.3"
+    assert val(on, "--initial-layer-speed") == "30"          # other Advanced settings still go through
+    off = slice_with({"fuzzy_skin": False, "first_layer_height": 0.3})
+    assert val(off, "--fuzzy-skin") == "none"
+    assert "--fuzzy-skin-thickness" not in off
+
+
+def test_flow_calibration_reaches_the_printer(monkeypatch):
+    from app import ace, addons, config as _cfg, main
+    up = upload_cube()
+    r = client.post("/api/slice", json={"upload_id": up["upload_id"], "copies": 1,
+                                        "machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1",
+                                        "filament": "VX Generic PETG"})
+    job = wait_job(r.json()["job"])
+    real_get = _cfg.get
+    monkeypatch.setattr(_cfg, "get", lambda k: "http://192.168.2.50:7125" if k == "moonraker_url" else real_get(k))
+    monkeypatch.setattr(main, "_pi_address", lambda host: "192.168.2.10")
+    sent = {}
+    monkeypatch.setattr(ace, "_request", lambda kind, action, data: sent.update(data=data) or
+                        {"type": "print", "state": "downloading", "code": 200})
+    client.post(f"/api/jobs/{job['id']}/send", json={"start": True, "flow": True, "level": False,
+                                                    "slot": {"index": 0, "type": "PETG", "color": "FFFFFF"}})
+    assert sent["data"]["task_settings"]["flow_calibration"] == 1
+    assert "auto_leveling" not in sent["data"]["task_settings"]
+    # Without a slot (Moonraker path), the Rinkhals setting is switched instead.
+    props = []
+    monkeypatch.setattr(addons, "set_print_option", lambda prop, on: props.append((prop, on)))
+    monkeypatch.setattr(addons.requests, "post", lambda *a, **k: type("R", (), {"ok": True, "json": lambda s: {}})())
+    client.post(f"/api/jobs/{job['id']}/send", json={"start": True, "flow": True, "level": True})
+    assert props == [("mqtt_print_auto_leveling", True), ("mqtt_print_flow_calibration", True)]

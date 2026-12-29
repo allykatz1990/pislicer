@@ -129,7 +129,10 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
         # Temperatures belong to the filament, not the print profile, so they
         # aren't remembered with the print profile's other options.
         profiles.remember_options(process, {k: v for k, v in clean_opts.items()
-                                            if k not in ("nozzle_temp", "bed_temp", "bed_type")})
+                                            if k not in ("nozzle_temp", "bed_temp", "bed_type",
+                                                         # remembered on the phone instead, across profiles:
+                                                         "fuzzy_skin", "fuzzy_thickness",
+                                                         "fuzzy_point_distance", "first_layer_height")})
         if clean_opts.get("bed_type"):
             profiles.remember_plate(machine, clean_opts["bed_type"])   # the plate is per printer
     _queue.put(job_id)

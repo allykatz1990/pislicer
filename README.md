@@ -173,6 +173,15 @@ downloads the G-code from the Pi over a one-time link and feeds it from that
 slot, leveling first if the box is ticked. Without LAN Mode, *Send and print*
 falls back to Moonraker and prints with whatever is loaded.
 
+## Flow calibration before a print
+
+The job card's **Flow calibration first** box asks the printer to run its own
+flow calibration before printing, the option the Kobra S1's screen offers. Over
+LAN Mode it is `flow_calibration` in the print start's `task_settings`; on the
+Moonraker path it is Rinkhals' `mqtt_print_flow_calibration` setting, both as
+Rinkhals itself sends it. Not yet confirmed on a printer over LAN Mode; if the
+printer refuses it, the print doesn't start and the page says so.
+
 ## ACE dryer (Anycubic LAN Mode)
 
 The Jobs tab has an **ACE dryer** card: each ACE unit's temperature, and Start

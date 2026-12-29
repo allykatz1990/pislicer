@@ -61,6 +61,19 @@ def clean(opts: dict) -> dict:
     bed = _num(opts.get("bed_temp"), int)
     if bed is not None:
         o["bed_temp"] = max(0, min(130, bed))
+    # Fuzzy skin (outer walls only) and first layer height: plain fields on
+    # the Slice page, so they no longer need typing in "Any other setting".
+    if opts.get("fuzzy_skin") is not None:
+        o["fuzzy_skin"] = bool(opts["fuzzy_skin"])
+    th = _num(opts.get("fuzzy_thickness"))
+    if th is not None:
+        o["fuzzy_thickness"] = max(0.0, min(2.0, th))          # Orca's own limits
+    pd = _num(opts.get("fuzzy_point_distance"))
+    if pd is not None:
+        o["fuzzy_point_distance"] = max(0.01, min(5.0, pd))
+    flh = _num(opts.get("first_layer_height"))
+    if flh:
+        o["first_layer_height"] = max(0.05, min(1.0, flh))
     if opts.get("bed_type") in PLATES:
         o["bed_type"] = opts["bed_type"]
     free = {}
@@ -100,6 +113,19 @@ def to_args(o: dict) -> list[str]:
         args.append("--ensure-on-bed")
     if o.get("allow_mix_temp"):
         args.append("--allow-mix-temp")
+    if o.get("fuzzy_skin") is True:
+        args += ["--fuzzy-skin", "external",
+                 "--fuzzy-skin-thickness", str(o.get("fuzzy_thickness", 0.3)),
+                 "--fuzzy-skin-point-distance", str(o.get("fuzzy_point_distance", 0.8))]
+    elif o.get("fuzzy_skin") is False:
+        args += ["--fuzzy-skin", "none"]
+    if o.get("first_layer_height"):
+        args += ["--initial-layer-print-height", str(o["first_layer_height"])]
+    # "Any other setting" never repeats one of the fields above: the field wins,
+    # so a setting left over in Advanced can't fight it on the command line.
+    taken = {a[2:].replace("-", "_") for a in args if a.startswith("--")}
     for name, value in (o.get("free_form") or {}).items():
+        if name in taken:
+            continue
         args += [f"--{name.replace('_', '-')}", value]
     return args

@@ -40,7 +40,7 @@ from fastapi.staticfiles import StaticFiles
 from . import ace, addons, config, jobs, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.2.6"
+VERSION = "0.2.7"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -313,11 +313,14 @@ async def send(job_id: str, request: Request):
             # In a worker thread: while this waits for the printer's answer,
             # the printer is downloading the file from this same app.
             from starlette.concurrency import run_in_threadpool
-            result = await run_in_threadpool(_lan_print, job_id, path, body["slot"], bool(level))
+            result = await run_in_threadpool(_lan_print, job_id, path, body["slot"], bool(level),
+                                             bool(body.get("flow")))
             lan = {"lan": True}
         else:
+            flow = body.get("flow")
             result = addons.send_to_printer(path, start=bool(body.get("start")),
-                                            level=None if level is None else bool(level))
+                                            level=None if level is None else bool(level),
+                                            flow=None if flow is None else bool(flow))
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception:
@@ -347,7 +350,7 @@ def _pi_address(printer_host: str) -> str:
         return sock.getsockname()[0]
 
 
-def _lan_print(job_id: str, path: pathlib.Path, slot: dict, level: bool) -> dict:
+def _lan_print(job_id: str, path: pathlib.Path, slot: dict, level: bool, flow: bool = False) -> dict:
     """Have the printer download this G-code from the Pi and print it from `slot`."""
     import hashlib as _h
     import secrets
@@ -364,7 +367,7 @@ def _lan_print(job_id: str, path: pathlib.Path, slot: dict, level: bool) -> dict
     url = f"http://{_pi_address(host)}:{port}/api/printfile/{token}/{path.name}"
     job = jobs.read(job_id)
     colour = ((job.get("spool") or {}).get("color")) or ""
-    return ace.start_print(url, md5, path.stat().st_size, path.name, slot, colour, level)
+    return ace.start_print(url, md5, path.stat().st_size, path.name, slot, colour, level, flow)
 
 
 @app.get("/api/printfile/{token}/{name}")

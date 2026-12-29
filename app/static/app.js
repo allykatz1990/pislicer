@@ -206,6 +206,14 @@ function renderSlice() {
         ${num("walls", "Walls", "1", "profile")}
         ${tri("brim", "Brim")}
         ${num("brim_mm", "Brim width (mm)", "0.5", "5")}
+        <label>First layer height (mm)<input type="number" inputmode="decimal" step="0.02" id="o_flh"
+          data-opt="first_layer_height" data-remember="ps_flh" value="${esc(remembered("ps_flh", "0.3"))}"></label>
+        <label class="span2"><input type="checkbox" id="o_fuzzy" data-opt="fuzzy_skin" data-kind="bool"
+          data-remember="ps_fuzzy" ${remembered("ps_fuzzy", "1") === "1" ? "checked" : ""}> Fuzzy skin (outer walls)</label>
+        <label>Fuzzy thickness (mm)<input type="number" inputmode="decimal" step="0.05" id="o_fz_t"
+          data-opt="fuzzy_thickness" data-remember="ps_fz_t" value="${esc(remembered("ps_fz_t", "0.3"))}"></label>
+        <label>Fuzzy point distance (mm)<input type="number" inputmode="decimal" step="0.05" id="o_fz_d"
+          data-opt="fuzzy_point_distance" data-remember="ps_fz_d" value="${esc(remembered("ps_fz_d", "0.8"))}"></label>
         <label>Bed plate<select id="t_plate" data-opt="bed_type" data-kind="plate">
           <option value="Textured PEI Plate">Textured PEI</option>
           <option value="High Temp Plate">Smooth PEI</option>
@@ -269,6 +277,14 @@ function renderSlice() {
   };
   $("#addFree").onclick = (e) => { e.preventDefault(); $("#free").insertAdjacentHTML("beforeend", freeRow("", "")); };
   $("#go").onclick = startSlice;
+  // Fuzzy skin and first layer height are remembered on this phone, across
+  // print profiles (fuzzy for the boat parts, smooth for the lanterns).
+  const fuzzyFields = () => { ["#o_fz_t", "#o_fz_d"].forEach((q) => { $(q).disabled = !$("#o_fuzzy").checked; }); };
+  el.querySelectorAll("[data-remember]").forEach((inp) => inp.addEventListener("change", () => {
+    localStorage.setItem(inp.dataset.remember, inp.type === "checkbox" ? (inp.checked ? "1" : "0") : inp.value);
+    fuzzyFields();
+  }));
+  fuzzyFields();
   ["nozzle", "bed"].forEach((k) => { $("#t_" + k).oninput = (e) => { S.tempEdit[k] = e.target.value; }; });
   // A different plate has its own bed temperature: show that one.
   $("#t_plate").onchange = (e) => { S.plate = e.target.value; delete S.tempEdit.bed; loadTemps(); };
@@ -301,6 +317,11 @@ async function loadTemps() {
     : "Pick a filament to see its temperatures.";
 }
 
+function remembered(key, fallback) {
+  const v = localStorage.getItem(key);
+  return v === null ? fallback : v;
+}
+
 function freeRow(k, v) {
   return `<div class="grid2 free"><input placeholder="setting, e.g. seam_position" value="${esc(k)}">
           <input placeholder="value" value="${esc(v)}"></div>`;
@@ -314,6 +335,8 @@ function readOptions() {
     if (inp.type === "checkbox") { if (inp.checked) o[key] = true; return; }
     if (inp.dataset.kind === "tri") { if (inp.value !== "") o[key] = inp.value === "1"; return; }
     if (inp.dataset.kind === "plate") { o[key] = inp.value; return; }   // always sent, never left to Orca
+    if (inp.dataset.kind === "bool") { o[key] = inp.checked; return; }   // on and off are both sent
+    if (inp.disabled) return;
     // A temperature box still showing the profile's own value isn't an override.
     if (inp.dataset.profile !== undefined && inp.value !== "" && Number(inp.value) === Number(inp.dataset.profile)) return;
     if (inp.value !== "") o[key] = Number(inp.value);
@@ -399,6 +422,8 @@ function jobCard(job) {
          <div data-slots class="small muted">Reading the ACE slots…</div>
          <label class="small"><input type="checkbox" data-level ${localStorage.getItem("ps_level") === "1" ? "checked" : ""}>
            Level the bed first (for Send and print)</label>
+         <label class="small"><input type="checkbox" data-flow ${localStorage.getItem("ps_flow") === "1" ? "checked" : ""}>
+           Flow calibration first (the printer's own, before the print)</label>
          <label class="small"><input type="checkbox" data-dry ${localStorage.getItem("ps_dry") === "1" ? "checked" : ""}>
            Dry the filament while it prints (ACE dryer, for the print's length)</label>
          <div class="row"><button class="btn" style="flex:1" data-act="send">Send to printer</button>
@@ -483,15 +508,18 @@ function wireJobCard(job, box) {
         // The leveling box is remembered on this phone for next time.
         const level = !!(box.querySelector("[data-level]") || {}).checked;
         const dry = !!(box.querySelector("[data-dry]") || {}).checked;
+        const flow = !!(box.querySelector("[data-flow]") || {}).checked;
+        localStorage.setItem("ps_flow", flow ? "1" : "0");
         localStorage.setItem("ps_level", level ? "1" : "0");
         localStorage.setItem("ps_dry", dry ? "1" : "0");
-        const extras = [level ? "leveling the bed first" : "without leveling", dry ? "drying the filament as it prints" : ""]
+        const extras = [level ? "leveling the bed first" : "without leveling", flow ? "running flow calibration" : "",
+                        dry ? "drying the filament as it prints" : ""]
           .filter(Boolean).join(", ");
         if (!confirm(`Send this to the printer and start printing now, ${extras}?`)) return;
         b.disabled = true;
         try {
           const slot = chosenSlot(box);
-          const r = await api(`/jobs/${job.id}/send`, { json: { start: true, level, dry, slot } });
+          const r = await api(`/jobs/${job.id}/send`, { json: { start: true, level, flow, dry, slot } });
           let msg = level ? "Sent. The printer levels the bed, then prints" : "Sent. The print is starting";
           msg += r.lan && slot ? ` from ACE slot ${slot.index + 1}.` : ".";
           if (r.dry) msg += ` The ACE is drying at ${r.dry.temp}°C for ${Math.floor(r.dry.minutes / 60)}h ${r.dry.minutes % 60}m.`;

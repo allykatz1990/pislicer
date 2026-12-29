@@ -160,7 +160,26 @@ def _printer_host() -> str:
 
 def set_leveling(on: bool) -> None:
     """Switch Rinkhals' "Auto leveling when starting prints" setting, and check it took."""
+    set_print_option("mqtt_print_auto_leveling", on)
+
+
+def set_flow_calibration(on: bool) -> None:
+    """
+    Switch Rinkhals' "Flow calibration when starting prints" setting
+    (mqtt_print_flow_calibration in the Rinkhals Moonraker app, read for every
+    print in kobra.py, sent as task_settings.flow_calibration).
+    """
+    set_print_option("mqtt_print_flow_calibration", on)
+
+
+_PRINT_OPTIONS = ("mqtt_print_auto_leveling", "mqtt_print_flow_calibration")
+
+
+def set_print_option(prop: str, on: bool) -> None:
+    """Set one of Rinkhals' per-print start options over SSH, and check it took."""
     import paramiko                               # only needed for this feature
+    if prop not in _PRINT_OPTIONS:                # only these two, never anything typed in
+        raise ValueError("Unknown printer option")
     value = "True" if on else "False"
     password = config.get("printer_ssh_password") or RINKHALS_LOGIN[1]
     ssh = paramiko.SSHClient()
@@ -177,18 +196,18 @@ def set_leveling(on: bool) -> None:
         raise ValueError(f"Couldn't reach the printer over SSH ({e.__class__.__name__}). "
                          "Leveling needs Rinkhals on the printer.")
     try:
-        cmd = (f"{RINKHALS_TOOLS} && set_app_property 40-moonraker mqtt_print_auto_leveling {value}"
-               f" && get_app_property 40-moonraker mqtt_print_auto_leveling")
+        cmd = (f"{RINKHALS_TOOLS} && set_app_property 40-moonraker {prop} {value}"
+               f" && get_app_property 40-moonraker {prop}")
         _, out, err = ssh.exec_command(cmd, timeout=15)
         result = out.read().decode(errors="replace").strip().splitlines()
         if not result or result[-1].strip() != value:
-            raise ValueError("The printer didn't take the leveling setting. "
+            raise ValueError("The printer didn't take the print start setting. "
                              "Is Rinkhals installed and up to date?")
     finally:
         ssh.close()
 
 
-def send_to_printer(gcode_path, start: bool = False, level=None) -> dict:
+def send_to_printer(gcode_path, start: bool = False, level=None, flow=None) -> dict:
     """
     Upload one G-code file to the printer through Moonraker. One request, no
     polling. start=True also starts the print (the page asks you to confirm).
@@ -201,6 +220,8 @@ def send_to_printer(gcode_path, start: bool = False, level=None) -> dict:
         raise ValueError("No printer address is set (Settings)")
     if start and level is not None:
         set_leveling(bool(level))
+    if start and flow is not None:
+        set_flow_calibration(bool(flow))
     with open(gcode_path, "rb") as fh:
         r = requests.post(f"{url}/server/files/upload",
                           files={"file": (gcode_path.name, fh, "application/octet-stream")},
