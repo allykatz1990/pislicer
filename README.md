@@ -141,7 +141,8 @@ A program that lays the plate out itself sends places instead of counts:
 `{"at": [{"x": 10, "y": 20, "spin": 90}], "settings": {"walls": 6, "infill_pct": 50, "supports": false}}`,
 one place for each piece. `x` and `y` are in mm, from the front left corner of the
 bed to the front left corner of the part's outline after it was turned by `spin`
-degrees. Nothing is moved after that, and the settings are this part's own.
+degrees. `"mirror": true` takes the mirror image of the part, left to right, and then
+turns it. Nothing is moved after that, and the settings are this part's own.
 `POST /api/slice` then also takes `"material": "ASA"`, which refuses a filament
 profile made of something else, and `"remember": false`, which leaves your last
 options for the print profile alone. `GET /api/profiles` says how big each

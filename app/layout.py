@@ -6,6 +6,7 @@ before anything is sliced. So here nothing may be moved again. OrcaSlicer's comm
 takes such a plate as a list (--load-assemble-list): a file, a place and settings for every
 piece. It can't turn a part, so each one is turned here first, flat on the bed only.
 
+A piece may be the mirror image of its file ("mirror": true, left to right, before it is turned).
 Places are in mm from the front left corner of the bed to the front left corner of the
 part's outline, after it was turned.
 """
@@ -27,7 +28,7 @@ def clean(part: dict) -> dict:
         x, y, spin = float(a["x"]), float(a["y"]), float(a.get("spin") or 0)
         if not (0 <= x < 5000 and 0 <= y < 5000 and math.isfinite(spin)):
             raise ValueError("off the bed")
-        at.append({"x": x, "y": y, "spin": spin % 360})
+        at.append({"x": x, "y": y, "spin": spin % 360, **({"mirror": True} if a.get("mirror") is True else {})})
     s, out = part.get("settings") or {}, {}
     if s.get("walls"):
         out["walls"] = max(1, min(20, int(s["walls"])))
@@ -35,7 +36,7 @@ def clean(part: dict) -> dict:
         out["infill_pct"] = max(0, min(100, int(s["infill_pct"])))
     if s.get("supports") is not None:
         out["supports"] = bool(s["supports"])
-    return {"at": at, "settings": out, "as_is": len(at), "mirrored": 0}
+    return {"at": at, "settings": out, "as_is": sum("mirror" not in a for a in at), "mirrored": sum("mirror" in a for a in at)}
 
 
 def _points(values) -> list:
@@ -75,14 +76,15 @@ def write(jdir: pathlib.Path, parts: list, machine: dict) -> pathlib.Path:
         if "supports" in s:
             own["enable_support"] = "1" if s["supports"] else "0"
         for a in part["at"]:
-            if a["spin"] not in turned:
-                to = jdir / "laid" / f"{i}-{a['spin']:g}" / pathlib.Path(part["file"]).name
+            way = (a["spin"], bool(a.get("mirror")))
+            if way not in turned:                    # mirrored left to right first, then turned
+                to = jdir / "laid" / f"{i}-{a['spin']:g}{'-mirrored' if way[1] else ''}" / pathlib.Path(part["file"]).name
                 to.parent.mkdir(parents=True, exist_ok=True)
-                now = mirror._transform(tris, a["spin"], 1.0)
+                now = mirror._transform(mirror._mirror(tris, "x") if way[1] else tris, a["spin"], 1.0)
                 low = [min(v[k] for t in now for v in t) for k in range(3)]
                 mirror._write_stl(to, [tuple((v[0] - low[0], v[1] - low[1], v[2] - low[2]) for v in t) for t in now])
-                turned[a["spin"]] = to
-            objects.append({"path": str(turned[a["spin"]].resolve()), "count": 1, "filaments": [1],
+                turned[way] = to
+            objects.append({"path": str(turned[way].resolve()), "count": 1, "filaments": [1],
                             "pos_x": [x0 + a["x"]], "pos_y": [y0 + a["y"]], "pos_z": [0.0], "print_params": own})
     out = jdir / "laid" / "plate.json"
     out.write_text(json.dumps({"plates": [{"plate_name": "", "need_arrange": False, "objects": objects}]}))

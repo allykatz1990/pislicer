@@ -1002,20 +1002,24 @@ def test_a_plate_that_is_laid_out_already(tmp_path, monkeypatch):
     from app import config, jobs, layout, mirror, profiles
     _lopsided_stl(tmp_path / "l.stl")
     plan = {"name": "Batch plate 1", "parts": [{"at": [{"x": 10, "y": 20, "spin": 90}, {"x": 100, "y": 20}], "settings": {"walls": 6, "infill_pct": 50, "supports": False}},
-                                               {"at": [{"x": 0, "y": 150, "spin": 0}]}]}
+                                               {"at": [{"x": 0, "y": 150, "spin": 0}, {"x": 60, "y": 150, "mirror": True}]}]}
     up = _plate([("hull_1.stl", 0, 0), ("rail post.stl", 0, 0)], plan=plan, data=(tmp_path / "l.stl").read_bytes()).json()
-    assert [(p["as_is"], p["mirrored"]) for p in up["parts"]] == [(2, 0), (1, 0)]
+    assert [(p["as_is"], p["mirrored"]) for p in up["parts"]] == [(2, 0), (1, 1)]
     asked = []
     monkeypatch.setattr(profiles, "remember_options", lambda *a: asked.append(a))
     body = {"upload_id": up["upload_id"], "copies": 3, **PLATE_ON, "remember": False, "options": {"auto_orient": True, "rotate_z": 45, "layer_height": 0.2}}
     job = wait_job(client.post("/api/slice", json=body).json()["job"])
-    assert job["status"] == "done" and job["parts"] == 3 and job["copies"] == 1 and job["options"] == {"layer_height": 0.2} and not asked, job
+    assert job["status"] == "done" and job["parts"] == 4 and job["copies"] == 1 and job["options"] == {"layer_height": 0.2} and not asked, job
     args = last_args()
     assert "--arrange" not in args and "--orient" not in args and "--rotate" not in args and "--layer-height" in args
     objects = json.loads(pathlib.Path(args[args.index("--load-assemble-list") + 1]).read_text())["plates"][0]["objects"]
     assert [(pathlib.Path(o["path"]).name, o["pos_x"], o["pos_y"], o["print_params"]) for o in objects] == [
         ("hull_1.stl", [10], [20], {"wall_loops": "6", "sparse_infill_density": "50%", "enable_support": "0"}),
-        ("hull_1.stl", [100], [20], {"wall_loops": "6", "sparse_infill_density": "50%", "enable_support": "0"}), ("rail post.stl", [0], [150], {})]
+        ("hull_1.stl", [100], [20], {"wall_loops": "6", "sparse_infill_density": "50%", "enable_support": "0"}), ("rail post.stl", [0], [150], {}), ("rail post.stl", [60], [150], {})]
+    right = lambda f: sum(v[0] for t in mirror._read_stl(pathlib.Path(f)) for v in t if v[2] > 5)
+    wide = max(v[0] for t in mirror._read_stl(pathlib.Path(objects[2]["path"])) for v in t)
+    n = sum(v[2] > 5 for t in mirror._read_stl(pathlib.Path(objects[2]["path"])) for v in t)
+    assert abs(right(objects[2]["path"]) + right(objects[3]["path"]) - n * wide) < .01 and right(objects[2]["path"]) != right(objects[3]["path"])
     was, turned, flat = (sorted({v for t in mirror._read_stl(pathlib.Path(f)) for v in t}) for f in (tmp_path / "l.stl", objects[0]["path"], objects[1]["path"]))
     size = lambda pts: [round(max(p[i] for p in pts) - min(p[i] for p in pts), 3) for i in range(3)]
     assert size(turned) == [size(was)[1], size(was)[0], size(was)[2]] and size(flat) == size(was)               # a quarter turn, lying as before
@@ -1024,7 +1028,7 @@ def test_a_plate_that_is_laid_out_already(tmp_path, monkeypatch):
     assert "; printing object hull_1.stl id:0 copy 0" in text and "NAME=rail_post.stl_id_2_copy_0" in text       # as if they came from files
     monkeypatch.setenv("FAKE_ORCA_LOSE", "1")
     job = wait_job(client.post("/api/slice", json=body).json()["job"])
-    assert job["status"] == "failed" and "2 of the 3 parts" in job["error"]
+    assert job["status"] == "failed" and "3 of the 4 parts" in job["error"]
     for bad in ({"at": [{"x": -5, "y": 1}]}, {"at": [{"y": 1}]}, {"at": "here"}, {"at": [{"x": "nan", "y": 1}]}):
         assert _plate([("a.stl", 1, 0)], plan={"parts": [bad]}).status_code == 400
     assert _plate([("a.stl", 1, 0), ("b.stl", 1, 0)], plan={"parts": [plan["parts"][1], {"as_is": 1}]}).status_code == 400
