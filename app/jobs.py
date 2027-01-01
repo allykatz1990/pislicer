@@ -24,6 +24,8 @@ from . import addons, mirror, config, options, profiles, slicer, thumbnail
 
 log = logging.getLogger("pislicer.jobs")
 
+MAX_PIECES = 200          # on one plate, all parts and copies together
+
 _queue: "queue.Queue[str]" = queue.Queue()
 _lock = threading.Lock()
 
@@ -80,10 +82,23 @@ def short_name(text: str) -> str:
 
 def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: str,
            process: str, filament: str | None, spool_id: int | None, opts: dict,
-           test_for: dict | None = None) -> str:
-    """Validate the request, copy the model into a new job folder, and queue it."""
+           test_for: dict | None = None, plate: list | None = None) -> str:
+    """
+    Validate the request, copy the model into a new job folder, and queue it.
+    plate: several different parts on one plate, as [{path, name, as_is, mirrored}].
+    Then copies means how many times the whole set, and upload_path isn't used.
+    """
     copies = max(1, min(int(copies), config.MAX_COPIES))
     clean_opts = options.clean(opts or {})
+    if plate:
+        plate = [p for p in plate if p["as_is"] + p["mirrored"] > 0]
+        if not plate:
+            raise ValueError("Set at least one part to 1 or more")
+        # Each part says itself how many are mirrored, so the page's "Mirrored copies" is off.
+        clean_opts = {k: v for k, v in clean_opts.items() if k not in ("mirror", "mirror_axis")}
+        pieces = copies * sum(p["as_is"] + p["mirrored"] for p in plate)
+        if pieces > MAX_PIECES:
+            raise ValueError(f"That's {pieces} parts on one plate, and {MAX_PIECES} is the most")
     # Resolve profiles now so a bad choice is reported immediately.
     machine_path = profiles.path_for("machine", machine)
     process_path = profiles.path_for("process", process)
@@ -103,20 +118,31 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
     job_id = uuid.uuid4().hex[:10]
     jdir = _job_dir(job_id)
     jdir.mkdir(parents=True)
-    model = jdir / ("model" + upload_path.suffix.lower())
-    shutil.copy(upload_path, model)
-    model = slicer.normalize_model(model)
+    if plate:
+        kept = []
+        for i, part in enumerate(plate):
+            to = jdir / "parts" / str(i) / part["path"].name      # its own name: OrcaSlicer writes it into the G-code
+            to.parent.mkdir(parents=True)
+            shutil.copy(part["path"], to)
+            kept.append({"file": str(to.relative_to(jdir)), **{k: part[k] for k in ("name", "as_is", "mirrored")}})
+        plate = kept
+        model = jdir / kept[0]["file"]
+    else:
+        model = jdir / ("model" + upload_path.suffix.lower())
+        shutil.copy(upload_path, model)
+        model = slicer.normalize_model(model)
 
-    stem = short_name(pathlib.Path(original_name).stem)
+    stem = short_name(original_name if plate else pathlib.Path(original_name).stem)
     # Mirrored copies count on top of the original, as asked for (Dec 29):
     # 1 copy = the part plus 1 mirrored, 15 copies = 16 parts, 8 of each.
-    parts = copies + 1 if clean_opts.get("mirror") else copies
+    parts = pieces if plate else copies + 1 if clean_opts.get("mirror") else copies
     data = {
         "id": job_id,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "status": "queued",
         "model_name": original_name,
-        "model_file": model.name,
+        "model_file": str(model.relative_to(jdir)),
+        "plate_parts": plate,              # several different parts, or None for one model
         "copies": copies,
         "parts": parts,                    # pieces asked for on the plate
         "machine": machine, "process": process, "filament": filament,
@@ -124,7 +150,7 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
         "options": clean_opts,
         "paths": {"machine": str(machine_path), "process": str(process_path),
                   "filament": str(filament_path)},
-        "output_name": f"{stem}_x{parts}{'_mirror' if clean_opts.get('mirror') else ''}_{short_name(process)[:16]}.gcode",
+        "output_name": f"{stem}_{short_name(process)[:16]}.gcode" if plate else f"{stem}_x{parts}{'_mirror' if clean_opts.get('mirror') else ''}_{short_name(process)[:16]}.gcode",
         # Set when this job is the test slice for a newly uploaded profile.
         "test_for": test_for,
     }
@@ -227,6 +253,12 @@ def _process(job_id: str) -> None:
         n_orig, n_mirr = mirror.split(job.get("parts") or job["copies"] + 1)
         files = [orig] * n_orig + [mirr] * n_mirr
         _update(job_id, mirror={"axis": o.get("mirror_axis", "x"), "as_is": n_orig, "mirrored": n_mirr})
+    if job.get("plate_parts"):
+        try:
+            files = _plate_files(jdir, job["plate_parts"], job["copies"])
+        except (RuntimeError, ValueError, OSError) as e:
+            _update(job_id, status="failed", error=f"Couldn't make the mirrored part: {e}", finished=time.time())
+            return
     for attempt in range(3):
         filament = pathlib.Path(p["filament"])
         if job.get("spool"):
@@ -305,6 +337,21 @@ def _process(job_id: str) -> None:
     _report_test(job, True, f"Test cube sliced: {stats.get('time') or 'time unknown'}{fixed_note}", job_id)
 
 
+def _plate_files(jdir: pathlib.Path, parts: list, sets: int) -> list:
+    """
+    Every STL to load for a plate of different parts, each as often as it's wanted.
+    A mirrored one is written next to it under the same file name, so the G-code
+    calls both by the part's name.
+    """
+    files = []
+    for part in parts:
+        src = jdir / part["file"]
+        files += [src] * (part["as_is"] * sets)
+        if part["mirrored"]:
+            files += [mirror.flipped(src, src.parent / "mirrored" / src.name)] * (part["mirrored"] * sets)
+    return files
+
+
 def _report_test(job: dict, ok: bool, message: str, job_id: str = "", rejected=None) -> None:
     """If this was a profile's test slice, record the result on that profile."""
     t = job.get("test_for")
@@ -353,6 +400,7 @@ def fix_and_retry(job_id: str) -> dict:
     new_id = create(model, job["model_name"], job["copies"], job["machine"], job["process"],
                     None if job.get("spool") else job["filament"],
                     (job.get("spool") or {}).get("id"), job.get("options") or {},
+                    plate=[{**x, "path": _job_dir(job_id) / x["file"]} for x in job.get("plate_parts") or []] or None,
                     test_for=job.get("test_for"))      # a profile test re-tests the profile
     return {"job": new_id, "fixed": fixed}
 

@@ -105,6 +105,16 @@ def _mirror(tris: list, axis: str) -> list:
     return [(f(a), f(c), f(b)) for a, b, c in tris]
 
 
+def flipped(stl: pathlib.Path, to: pathlib.Path, axis: str = "x") -> pathlib.Path:
+    """
+    Just the mirror image, for a part on a plate of several. Any axis along the bed
+    gives the same part, only turned, and OrcaSlicer places it anyway.
+    """
+    to.parent.mkdir(parents=True, exist_ok=True)
+    _write_stl(to, _on_bed(_mirror(_read_stl(stl), axis)))
+    return to
+
+
 def prepare_model(model: pathlib.Path, out_dir: pathlib.Path, axis: str,
                   rotate_z: float = 0.0, scale_pct: float = 100.0):
     """Like prepare(), for any model file: non-STL models go through OrcaSlicer first."""

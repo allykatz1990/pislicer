@@ -177,9 +177,14 @@ function renderSlice() {
   el.innerHTML = `
     <label class="pick" id="pickLabel">
       <input type="file" id="file" accept=".stl,.3mf,.obj,.step,.stp,.amf,.txt">
-      ${S.upload ? `<b>${esc(S.upload.name)}</b><span>Tap to choose a different file</span>`
+      ${S.upload ? `<b>${esc(S.upload.name)}</b><span>${S.upload.parts ? "Several parts on one plate. Tap" : "Tap"} to choose a different file</span>`
                  : `<b>Choose a model</b><span>STL, 3MF, OBJ or STEP</span>`}
     </label>
+
+    ${S.upload && S.upload.parts ? `<div class="card" id="parts"><b>Parts on this plate</b>
+      <table class="parts"><tr><th></th><th>As is</th><th>Mirrored</th></tr>${S.upload.parts.map((p, i) => `<tr><td>${esc(p.name)}</td>${["as_is", "mirrored"].map((k) => `
+        <td><input type="number" inputmode="numeric" min="0" max="50" value="${p[k]}" data-part="${i}" data-k="${k}" aria-label="${esc(p.name)}, ${k === "as_is" ? "as is" : "mirrored"}"></td>`).join("")}</tr>`).join("")}</table>
+      <div class="muted small" id="partsNote"></div></div>` : ""}
 
     <div class="card">
       <div class="row between"><b>Presets</b>
@@ -194,12 +199,12 @@ function renderSlice() {
 
     <div class="card">
       <div class="row between">
-        <div><b>Copies</b><div class="muted small">on one plate</div></div>
+        <div><b>Copies</b><div class="muted small">${S.upload && S.upload.parts ? "of the whole set, on one plate" : "on one plate"}</div></div>
         <div class="stepper">
           <button class="btn" id="minus">−</button><output id="copies">${S.copies}</output><button class="btn" id="plus">+</button>
         </div>
       </div>
-      <div class="row" style="margin-top:10px">
+      <div class="row" style="margin-top:10px" ${S.upload && S.upload.parts ? "hidden" : ""}>
         <label class="row" style="margin:0;flex:1;color:var(--text)"><input type="checkbox" id="o_mirror" data-opt="mirror"
           ${o.mirror ? "checked" : ""}> Mirrored copies</label>
         <select id="o_mirror_axis" data-opt="mirror_axis" data-kind="plate" style="flex:1" ${o.mirror ? "" : "hidden"}>
@@ -306,7 +311,16 @@ function renderSlice() {
   // Mirrored copies: each copy is on top of the original (1 copy = the part
   // and its mirror image; 15 copies = 16 parts, 8 of each). An odd total puts
   // the extra one as is. The Pi does the same split (mirror.split).
+  // A plate of several parts has its own mirrored counts, so that tick box is out of the way then.
+  const partsNote = () => {
+    const one = S.upload.parts.reduce((n, p) => n + p.as_is + p.mirrored, 0);
+    $("#partsNote").textContent = one ? `${one * S.copies} part${one * S.copies === 1 ? "" : "s"} on the plate. The result says if fewer fit.` : "Set at least one part to 1 or more.";
+  };
+  el.querySelectorAll("[data-part]").forEach((i) => { i.oninput = () => {
+    S.upload.parts[i.dataset.part][i.dataset.k] = Math.max(0, Math.min(50, parseInt(i.value, 10) || 0)); partsNote();
+  }; });
   const mirrorNote = () => {
+    if (S.upload && S.upload.parts) return partsNote();
     const on = $("#o_mirror").checked;
     $("#o_mirror_axis").hidden = !on;
     if (!on) { $("#mirrorNote").textContent = ""; return; }
@@ -457,7 +471,7 @@ async function applyPreset(name) {
     S.spoolId = null;
     if (has("filament", p.filament)) S.filament = p.filament; else if (p.filament) missing.push("filament");
   }
-  S.copies = p.copies || 1;
+  if (!(S.upload && S.upload.parts)) S.copies = p.copies || 1;      // a plate of several parts has its own counts
   const o = { ...(p.options || {}) };
   // These four are remembered on the phone rather than per profile.
   const mem = { first_layer_height: "ps_flh", fuzzy_thickness: "ps_fz_t", fuzzy_point_distance: "ps_fz_d" };
@@ -588,7 +602,7 @@ async function startSlice() {
   S.opts = readOptions();
   try {
     const { job } = await api("/slice", { json: {
-      upload_id: S.upload.upload_id, copies: S.copies,
+      upload_id: S.upload.upload_id, copies: S.copies, parts: S.upload.parts,
       machine: S.machine, process: S.process,
       filament: S.spoolId == null ? S.filament : null, spool_id: S.spoolId,
       options: S.opts,

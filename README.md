@@ -5,7 +5,7 @@ Anycubic Slicer Next profiles. Upload an STL, pick how many copies and which
 profile, tap **Slice**, and download the G-code (or send it to the printer).
 No PC needed.
 
-> **Status: 0.3.** In daily use on an Anycubic Kobra S1 (Rinkhals firmware).
+> **Status: 0.4.** In daily use on an Anycubic Kobra S1 (Rinkhals firmware).
 > Other printers are new: see [Other printers](#other-printers) for what has
 > and hasn't been tested, and [Known gaps](#known-gaps).
 
@@ -14,6 +14,9 @@ No PC needed.
 - **Phone-first page** with big buttons; installable as an app.
 - **Copies on one plate**: ask for 4 and OrcaSlicer arranges them. If fewer fit,
   the result says "4 asked, 3 fit".
+- **Several parts on one plate**, each with its own count, as is and mirrored,
+  when [MonsterMate](https://github.com/allykatz1990/monstermate) hands over a
+  plate (see [Plates from other programs](#plates-from-other-programs)).
 - **Profile library**: upload print, filament and printer presets exported from
   OrcaSlicer or Anycubic Slicer Next (`.json`, `.zip`, `.orca_printer`,
   `.orca_filament`, `.anycubic_printer`, `.anycubic_filament`) ("ASA high quality", "PLA fast", "ASA with
@@ -120,6 +123,16 @@ mirror option, so the Pi writes the two versions as STL files (app/mirror.py);
 3MF, OBJ and STEP models are turned into STL by OrcaSlicer first, and a model
 with several objects becomes one part. Auto-orient, if on, turns each part
 separately.
+
+## Plates from other programs
+
+`POST /api/plate` takes up to 40 STL files at once (form field `files`) with a
+`plan`, a JSON text in the same order:
+`{"name": "Plate 11", "parts": [{"as_is": 1, "mirrored": 0}, ...]}`. The answer
+has an `upload_id`, and the page opens with those parts at `/?upload=<upload_id>`.
+There you can change how many of each, and pick the profiles as always. **Copies**
+then means the whole set. OrcaSlicer places the parts itself, so they won't lie
+where they were on the plate you printed before.
 
 ## Presets
 

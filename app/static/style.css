@@ -129,3 +129,11 @@ summary { cursor: pointer; color: var(--accent); padding: 8px 0; }
 .chip.preset button { background: none; border: 0; color: inherit; font: inherit; }
 .preset-load { padding: 10px 6px 10px 14px; }
 .preset-del { padding: 10px 12px 10px 6px; color: var(--muted) !important; }
+
+.row[hidden] { display: none; }
+/* A plate of several parts: how many of each, as is and mirrored */
+.parts { width: 100%; border-collapse: collapse; margin: 8px 0; }
+.parts th { font-weight: 400; font-size: 13px; text-align: left; opacity: .75; }
+.parts td { padding: 4px 0; overflow-wrap: anywhere; }
+.parts td + td, .parts th + th { width: 84px; padding-left: 8px; }
+.parts input { width: 100%; }

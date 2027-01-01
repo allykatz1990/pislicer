@@ -213,6 +213,12 @@ def test_password_when_set():
         assert r.status_code == 303
         assert client.get("/api/profiles").status_code == 200   # cookie kept by client
     finally:
+        # a model that came with a link or the Share sheet is still there after the login
+        client.cookies.clear()
+        assert client.get("/?upload=abc123", follow_redirects=False).headers["location"] == "/login?upload=abc123"
+        assert client.get("/?upload=//evil.example", follow_redirects=False).headers["location"] == "/login"
+        go = lambda word: client.post("/login?upload=abc123", data={"password": word}, follow_redirects=False).headers["location"]
+        assert go("nope") == "/login?wrong=1&upload=abc123" and go("hunter2") == "/?upload=abc123"
         config.save({"app_password": ""})
 
 
@@ -948,3 +954,56 @@ def test_mirrored_copies_load_both_files():
     assert job["parts"] == 3 and job["mirror"] == {"axis": "y", "as_is": 2, "mirrored": 1}
     kept = client.get("/api/profiles/options/0.20 @VX S1").json()
     assert "mirror" not in kept                            # per model, not remembered
+
+
+PLATE_ON = {"machine": "VX S1 0.4 nozzle", "process": "0.20 @VX S1", "filament": "VX Generic PETG"}
+
+
+def _plate(parts, name="Plate 11: hull_3, lid_1", plan=None, data=None):
+    data = data or (ROOT / "app/static/testcube.stl").read_bytes()
+    plan = {"name": name, "parts": [{"as_is": a, "mirrored": m} for _, a, m in parts]} if plan is None else plan
+    return client.post("/api/plate", data={"plan": json.dumps(plan)}, files=[("files", (n, data)) for n, _, _ in parts])
+
+
+def test_a_plate_of_several_parts(tmp_path, monkeypatch):
+    """Another program sends the STLs of one plate; the page opens them, and each is loaded as often as it's wanted."""
+    from app import jobs, mirror
+    _lopsided_stl(tmp_path / "l.stl")
+    r = _plate([("hull_3.stl", 1, 0), ("rail post.STL", 1, 2), ("spare.stl", 0, 0)], data=(tmp_path / "l.stl").read_bytes())
+    assert r.status_code == 200, r.text
+    up = r.json()
+    assert up["name"] == "Plate 11: hull_3, lid_1" and up["parts"][1] == {"name": "rail post", "as_is": 1, "mirrored": 2}
+    assert client.get(f"/api/upload/{up['upload_id']}").json() == up
+    body = {"upload_id": up["upload_id"], "copies": 2, **PLATE_ON, "options": {"mirror": True}}
+    job = wait_job(client.post("/api/slice", json=body).json()["job"])
+    assert job["status"] == "done", job
+    files = [pathlib.Path(a) for a in last_args() if a.endswith(".stl")]
+    assert [f.name for f in files] == ["hull_3.stl"] * 2 + ["rail post.stl"] * 6          # the G-code calls parts by these names
+    assert [f.parent.name == "mirrored" for f in files] == [False] * 4 + [True] * 4
+    center = lambda f: sum(v[0] for t in mirror._read_stl(f) for v in t if v[2] > 5)
+    assert center(files[2]) > 0 > center(files[-1])
+    assert job["parts"] == 8 and "mirror" not in job["options"] and job["output_name"].startswith("Plate-11-hull-3-lid-1_")
+    assert "--repetitions" not in last_args()
+    # the page changes the counts
+    job = wait_job(client.post("/api/slice", json={**body, "copies": 1, "parts": [{"as_is": 0, "mirrored": 1}, {"as_is": 1, "mirrored": 0}, {}]}).json()["job"])
+    files = [pathlib.Path(a) for a in last_args() if a.endswith(".stl")]
+    assert [(f.name, f.parent.name == "mirrored") for f in files] == [("hull_3.stl", True), ("rail post.stl", False)]
+    r = client.post("/api/slice", json={**body, "parts": [{}, {}, {}]})
+    assert r.status_code == 400 and "at least one" in r.json()["detail"]
+    # "slice it again" after a refused setting brings the whole plate along
+    jobs._update(job["id"], rejected=[{"key": "wall_loops"}])
+    monkeypatch.setattr(jobs, "_drop_settings", lambda job, bad: [{"key": bad[0], "profile": "x"}])
+    again = wait_job(jobs.fix_and_retry(job["id"])["job"])
+    assert again["status"] == "done" and [p["name"] for p in again["plate_parts"]] == ["hull_3", "rail post"]
+
+
+def test_bad_plates_are_refused():
+    from app import config
+    before = len(list(config.UPLOADS_DIR.iterdir()))
+    for r, words in ((_plate([("a.3mf", 1, 0)]), "isn't an STL"), (_plate([("a.stl", 1, 0)], data=b"hello" * 50), "isn't an STL"),
+                     (_plate([("a.stl", 1, 0)], plan={"parts": []}), "own entry"), (_plate([("a.stl", 1, 0)], plan=[]), "can't be read"),
+                     (_plate([("a.stl", "x", 0)]), "a number")):
+        assert r.status_code == 400 and words in r.json()["detail"], r.text
+    up = _plate([("../../evil<b>.stl", 1, 0)]).json()                    # a path in the name goes nowhere
+    assert up["parts"][0]["name"] == "evil_b_"
+    assert len(list(config.UPLOADS_DIR.iterdir())) == before + 1

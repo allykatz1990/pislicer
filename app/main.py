@@ -10,6 +10,7 @@ API (all under /api):
   GET  health, features, settings     status and add-on checks
   POST settings                        save add-on addresses from the Settings page
   POST upload                          store a model, returns an upload id
+  POST plate                           store several models that go on one plate, returns an upload id
   POST slice                           queue a slice job
   GET  jobs, jobs/{id}                 job list and one job's status
   GET  jobs/{id}/download              the G-code, as a proper .gcode download
@@ -40,7 +41,7 @@ from fastapi.staticfiles import StaticFiles
 from . import ace, addons, config, jobs, presets, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -87,7 +88,12 @@ async def _auth(request: Request, call_next):
         return await call_next(request)
     if request.url.path.startswith("/api/"):
         return JSONResponse({"detail": "Log in first"}, status_code=401)
-    return RedirectResponse("/login")
+    return RedirectResponse("/login" + _opens(request.query_params.get("upload", "")))
+
+
+def _opens(upload: str, start: str = "?") -> str:
+    """Keeps the model that a link or the Share sheet came with, across the login."""
+    return f"{start}upload={upload}" if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", upload) else ""
 
 
 @app.get("/login", response_class=HTMLResponse)
@@ -96,11 +102,11 @@ def login_page():
 
 
 @app.post("/login")
-def login(password: str = Form(...)):
+def login(password: str = Form(...), upload: str = ""):
     current = config.get("app_password")
     if not current or not hmac.compare_digest(password, current):
-        return RedirectResponse("/login?wrong=1", status_code=303)
-    resp = RedirectResponse("/", status_code=303)
+        return RedirectResponse("/login?wrong=1" + _opens(upload, "&"), status_code=303)
+    resp = RedirectResponse("/" + _opens(upload), status_code=303)
     resp.set_cookie("ps_auth", _token(current), httponly=True, samesite="lax",
                     max_age=60 * 60 * 24 * 365)
     return resp
@@ -242,11 +248,82 @@ def _upload_file(upload_id: str) -> tuple[pathlib.Path, str]:
     if not re.fullmatch(r"[a-f0-9]{12}", upload_id or ""):
         raise HTTPException(400, "Bad upload id")
     udir = config.UPLOADS_DIR / upload_id
+    if (udir / "plate.json").exists():           # several parts (save_plate): the first stands for all
+        plate = _read_plate(upload_id)
+        return plate["parts"][0]["path"], plate["name"]
     files = [f for f in udir.glob("upload.*")] if udir.is_dir() else []
     if not files:
         raise HTTPException(404, "That upload is gone. Pick the file again.")
     name = (udir / "name.txt").read_text() if (udir / "name.txt").exists() else files[0].name
     return files[0], name
+
+
+# --- several parts on one plate -------------------------------------------------
+# For programs like MonsterMate, which know which parts belong together: they send
+# the STL files with how many of each, and open /?upload=<id>. Kept as
+# uploads/<id>/plate.json and uploads/<id>/parts/<n>/<the file's own name>.
+# Each part keeps its own folder, because its file name is what OrcaSlicer calls
+# it in the G-code, and two parts may share a name.
+
+MAX_PARTS = 40          # different parts on one plate
+
+
+def _count(v) -> int:
+    try:
+        return max(0, min(int(v or 0), config.MAX_COPIES))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "How many of each part has to be a number")
+
+
+@app.post("/api/plate")
+def save_plate(files: list[UploadFile] = File(...), plan: str = Form(...)):
+    """
+    files: STL files. plan: JSON {"name": "...", "parts": [{"as_is": 1, "mirrored": 0}, ...]},
+    one entry per file, in the same order.
+    """
+    try:
+        data = json.loads(plan)
+        wanted, title = list(data["parts"]), str(data.get("name") or "").strip()[:120]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(400, "The plan for this plate can't be read")
+    if not wanted or len(wanted) != len(files) or len(files) > MAX_PARTS:
+        raise HTTPException(400, f"A plate takes 1 to {MAX_PARTS} files, each with its own entry in the plan")
+    upload_id = uuid.uuid4().hex[:12]
+    udir = config.UPLOADS_DIR / upload_id
+    udir.mkdir(parents=True)
+    limit, size, parts = config.MAX_UPLOAD_MB * 1024 * 1024, 0, []
+    try:
+        for i, (f, w) in enumerate(zip(files, wanted)):
+            name = re.sub(r"[^\w .()+-]", "_", pathlib.Path((f.filename or "").replace("\\", "/")).name).strip(". ")[-120:]
+            if not name.lower().endswith(".stl"):
+                raise HTTPException(400, f"{name or 'One file'} isn't an STL. A plate of several parts takes only those.")
+            dest = udir / "parts" / str(i) / (name[:-4] + ".stl")
+            dest.parent.mkdir(parents=True)
+            with dest.open("wb") as fh:
+                while chunk := f.file.read(1 << 20):
+                    size += len(chunk)
+                    if size > limit:
+                        raise HTTPException(413, f"Those files are bigger than {config.MAX_UPLOAD_MB} MB together")
+                    fh.write(chunk)
+            with dest.open("rb") as fh:
+                head, total = fh.read(512), dest.stat().st_size
+            if not (head.lstrip().lower().startswith(b"solid") or total == 84 + 50 * int.from_bytes(head[80:84], "little")):
+                raise HTTPException(400, f"{name} isn't an STL that can be read")
+            w = w if isinstance(w, dict) else {}
+            parts.append({"file": f"parts/{i}/{dest.name}", "name": dest.stem,
+                          "as_is": _count(w.get("as_is")), "mirrored": _count(w.get("mirrored"))})
+        (udir / "plate.json").write_text(json.dumps({"name": title or parts[0]["name"], "size": size, "parts": parts}))
+    except BaseException:
+        shutil.rmtree(udir, ignore_errors=True)
+        raise
+    return upload_info(upload_id)
+
+
+def _read_plate(upload_id: str) -> dict:
+    """plate.json, with each part's full path added."""
+    udir = config.UPLOADS_DIR / upload_id
+    data = json.loads((udir / "plate.json").read_text())
+    return {**data, "parts": [{**p, "path": udir / p["file"]} for p in data["parts"]]}
 
 
 @app.post("/api/upload")
@@ -257,6 +334,10 @@ def upload(file: UploadFile = File(...)):
 @app.get("/api/upload/{upload_id}")
 def upload_info(upload_id: str):
     path, name = _upload_file(upload_id)
+    if path.parent.parent.name == "parts":
+        plate = _read_plate(upload_id)
+        return {"upload_id": upload_id, "name": name, "size": plate["size"],
+                "parts": [{k: p[k] for k in ("name", "as_is", "mirrored")} for p in plate["parts"]]}
     return {"upload_id": upload_id, "name": name, "size": path.stat().st_size}
 
 
@@ -271,12 +352,17 @@ def share_target(model: UploadFile = File(...)):
 async def slice_job(request: Request):
     body = await request.json()
     path, name = _upload_file(body.get("upload_id"))
+    plate = None
+    if path.parent.parent.name == "parts":       # several parts: the page may have changed how many of each
+        plate = _read_plate(body["upload_id"])["parts"]
+        for p, now in zip(plate, body.get("parts") or []):
+            p.update(as_is=_count(now.get("as_is")), mirrored=_count(now.get("mirrored")))
     try:
         job_id = jobs.create(
             upload_path=path, original_name=name, copies=int(body.get("copies") or 1),
             machine=body.get("machine") or "", process=body.get("process") or "",
             filament=body.get("filament") or None, spool_id=body.get("spool_id") or None,
-            opts=body.get("options") or {})
+            opts=body.get("options") or {}, plate=plate)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"job": job_id}
