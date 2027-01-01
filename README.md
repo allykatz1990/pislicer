@@ -17,6 +17,9 @@ No PC needed.
 - **Several parts on one plate**, each with its own count, as is and mirrored,
   when [MonsterMate](https://github.com/allykatz1990/monstermate) hands over a
   plate (see [Plates from other programs](#plates-from-other-programs)).
+- **Plates laid out by another program**: MonsterMate's batches decide where every
+  part goes and which walls, infill and supports it gets, and Pi Slicer slices
+  exactly that.
 - **Profile library**: upload print, filament and printer presets exported from
   OrcaSlicer or Anycubic Slicer Next (`.json`, `.zip`, `.orca_printer`,
   `.orca_filament`, `.anycubic_printer`, `.anycubic_filament`) ("ASA high quality", "PLA fast", "ASA with
@@ -133,6 +136,16 @@ has an `upload_id`, and the page opens with those parts at `/?upload=<upload_id>
 There you can change how many of each, and pick the profiles as always. **Copies**
 then means the whole set. OrcaSlicer places the parts itself, so they won't lie
 where they were on the plate you printed before.
+
+A program that lays the plate out itself sends places instead of counts:
+`{"at": [{"x": 10, "y": 20, "spin": 90}], "settings": {"walls": 6, "infill_pct": 50, "supports": false}}`,
+one place for each piece. `x` and `y` are in mm, from the front left corner of the
+bed to the front left corner of the part's outline after it was turned by `spin`
+degrees. Nothing is moved after that, and the settings are this part's own.
+`POST /api/slice` then also takes `"material": "ASA"`, which refuses a filament
+profile made of something else, and `"remember": false`, which leaves your last
+options for the print profile alone. `GET /api/profiles` says how big each
+printer's bed is, its shape and its no-go areas.
 
 ## Presets
 

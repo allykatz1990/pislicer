@@ -38,10 +38,10 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ace, addons, config, jobs, presets, profiles, slicer
+from . import ace, addons, config, jobs, layout, presets, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -279,7 +279,9 @@ def _count(v) -> int:
 def save_plate(files: list[UploadFile] = File(...), plan: str = Form(...)):
     """
     files: STL files. plan: JSON {"name": "...", "parts": [{"as_is": 1, "mirrored": 0}, ...]},
-    one entry per file, in the same order.
+    one entry per file, in the same order. Another program may also lay the plate out itself
+    (MonsterMate's batches do): a part then has "at": [{"x": 10, "y": 20, "spin": 90}, ...], one
+    for each piece, and may have "settings": {"walls", "infill_pct", "supports"} of its own.
     """
     try:
         data = json.loads(plan)
@@ -312,6 +314,13 @@ def save_plate(files: list[UploadFile] = File(...), plan: str = Form(...)):
             w = w if isinstance(w, dict) else {}
             parts.append({"file": f"parts/{i}/{dest.name}", "name": dest.stem,
                           "as_is": _count(w.get("as_is")), "mirrored": _count(w.get("mirrored"))})
+            if w.get("at"):
+                try:
+                    parts[-1].update(layout.clean(w))
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    raise HTTPException(400, f"Where {name} goes on the plate can't be read")
+        if 0 < sum("at" in p for p in parts) < len(parts):
+            raise HTTPException(400, "Either every part has its place on the plate, or none has")
         (udir / "plate.json").write_text(json.dumps({"name": title or parts[0]["name"], "size": size, "parts": parts}))
     except BaseException:
         shutil.rmtree(udir, ignore_errors=True)
@@ -355,14 +364,15 @@ async def slice_job(request: Request):
     plate = None
     if path.parent.parent.name == "parts":       # several parts: the page may have changed how many of each
         plate = _read_plate(body["upload_id"])["parts"]
-        for p, now in zip(plate, body.get("parts") or []):
+        for p, now in zip(plate, [] if "at" in plate[0] else body.get("parts") or []):
             p.update(as_is=_count(now.get("as_is")), mirrored=_count(now.get("mirrored")))
     try:
         job_id = jobs.create(
             upload_path=path, original_name=name, copies=int(body.get("copies") or 1),
             machine=body.get("machine") or "", process=body.get("process") or "",
             filament=body.get("filament") or None, spool_id=body.get("spool_id") or None,
-            opts=body.get("options") or {}, plate=plate)
+            opts=body.get("options") or {}, plate=plate,
+            material=str(body.get("material") or ""), remember=body.get("remember") is not False)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"job": job_id}

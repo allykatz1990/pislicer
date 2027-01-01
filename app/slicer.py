@@ -117,11 +117,13 @@ def export_stl(model: pathlib.Path, out_dir: pathlib.Path) -> list[pathlib.Path]
 
 def slice_model(model: pathlib.Path, out_dir: pathlib.Path, machine: pathlib.Path,
                 process: pathlib.Path, filament: pathlib.Path, copies: int,
-                extra_args: list[str], files: list | None = None) -> dict:
+                extra_args: list[str], files: list | None = None,
+                laid: pathlib.Path | None = None) -> dict:
     """
     Slice one model. Returns {"gcode": path, "log": text, "method": ...}.
     files=[paths] instead loads exactly those files, each once, on one plate
     (mirrored copies: the original N times and the mirrored file M times).
+    laid=path instead slices a plate that is laid out already (layout.py).
     Raises RuntimeError with Orca's own message when slicing fails.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -130,13 +132,16 @@ def slice_model(model: pathlib.Path, out_dir: pathlib.Path, machine: pathlib.Pat
     def attempt(model_args, copy_args, method):
         for old in out_dir.glob("*.gcode"):
             old.unlink()
-        cmd = (_base_cmd() + ["--slice", "1"] + settings + ["--arrange", "1"]
+        # With a laid out plate Orca refuses --arrange, even "0": the list says it already.
+        cmd = (_base_cmd() + ["--slice", "1"] + settings + ([] if laid else ["--arrange", "1"])
                + copy_args + extra_args + ["--outputdir", str(out_dir)] + model_args)
         code, log = _run(cmd, out_dir)
         gcodes = sorted(out_dir.glob("*.gcode"))
         return code, log, (gcodes[0] if gcodes else None), method
 
-    if files:
+    if laid:
+        code, log, gcode, method = attempt([], ["--load-assemble-list", str(laid)], "laid out")
+    elif files:
         code, log, gcode, method = attempt([str(f) for f in files], [], "files")
     elif copies > 1:
         code, log, gcode, method = attempt([str(model)], ["--repetitions", str(copies)],

@@ -28,7 +28,7 @@ import shutil
 import threading
 import zipfile
 
-from . import compat, config
+from . import compat, config, layout
 
 KINDS = ("machine", "process", "filament")
 LIB_FILE = config.PROFILES_DIR / "library.json"
@@ -516,6 +516,7 @@ def list_profiles() -> dict:
                 # Handy facts for the picker, when present in the preset.
                 "material": _first(data.get("filament_type")),
                 "layer_height": _first(data.get("layer_height")),
+                **(layout.bed(data) if kind == "machine" else {}),
             })
         out[kind] = sorted(rows, key=lambda r: r["label"].lower())
     # For each print and filament profile, which of your printers it suits, so

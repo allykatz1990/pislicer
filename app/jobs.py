@@ -20,7 +20,7 @@ import time
 import traceback
 import uuid
 
-from . import addons, mirror, config, options, profiles, slicer, thumbnail
+from . import addons, mirror, config, layout, options, profiles, slicer, thumbnail
 
 log = logging.getLogger("pislicer.jobs")
 
@@ -82,11 +82,14 @@ def short_name(text: str) -> str:
 
 def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: str,
            process: str, filament: str | None, spool_id: int | None, opts: dict,
-           test_for: dict | None = None, plate: list | None = None) -> str:
+           test_for: dict | None = None, plate: list | None = None,
+           material: str = "", remember: bool = True) -> str:
     """
     Validate the request, copy the model into a new job folder, and queue it.
     plate: several different parts on one plate, as [{path, name, as_is, mirrored}].
     Then copies means how many times the whole set, and upload_path isn't used.
+    material: what the parts are meant to be made of. A filament profile of anything else is refused.
+    remember: False leaves the options you last used with this print profile as they are.
     """
     copies = max(1, min(int(copies), config.MAX_COPIES))
     clean_opts = options.clean(opts or {})
@@ -96,6 +99,9 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
             raise ValueError("Set at least one part to 1 or more")
         # Each part says itself how many are mirrored, so the page's "Mirrored copies" is off.
         clean_opts = {k: v for k, v in clean_opts.items() if k not in ("mirror", "mirror_axis")}
+        if "at" in plate[0]:             # laid out already: one of it, and nothing may move or turn a part
+            copies = 1
+            clean_opts = {k: v for k, v in clean_opts.items() if k not in layout.MOVES}
         pieces = copies * sum(p["as_is"] + p["mirrored"] for p in plate)
         if pieces > MAX_PIECES:
             raise ValueError(f"That's {pieces} parts on one plate, and {MAX_PIECES} is the most")
@@ -114,6 +120,10 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
     if not filament:
         raise ValueError("Pick a filament profile (or link one to the spool in Spoolman)")
     filament_path = profiles.path_for("filament", filament)
+    if material:
+        of = str(profiles._first((profiles._read_json(filament_path) or {}).get("filament_type")) or "")
+        if of.upper() != material.upper():
+            raise ValueError(f"The filament profile {filament} is {of or 'of no known material'}, and these parts want {material}")
 
     job_id = uuid.uuid4().hex[:10]
     jdir = _job_dir(job_id)
@@ -124,7 +134,7 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
             to = jdir / "parts" / str(i) / part["path"].name      # its own name: OrcaSlicer writes it into the G-code
             to.parent.mkdir(parents=True)
             shutil.copy(part["path"], to)
-            kept.append({"file": str(to.relative_to(jdir)), **{k: part[k] for k in ("name", "as_is", "mirrored")}})
+            kept.append({"file": str(to.relative_to(jdir)), **{k: part[k] for k in ("name", "as_is", "mirrored", "at", "settings") if k in part}})
         plate = kept
         model = jdir / kept[0]["file"]
     else:
@@ -155,7 +165,7 @@ def create(upload_path: pathlib.Path, original_name: str, copies: int, machine: 
         "test_for": test_for,
     }
     _write(job_id, data)
-    if not test_for:
+    if remember and not test_for:
         # Temperatures belong to the filament, not the print profile, so they
         # aren't remembered with the print profile's other options.
         profiles.remember_options(process, {k: v for k, v in clean_opts.items()
@@ -253,11 +263,15 @@ def _process(job_id: str) -> None:
         n_orig, n_mirr = mirror.split(job.get("parts") or job["copies"] + 1)
         files = [orig] * n_orig + [mirr] * n_mirr
         _update(job_id, mirror={"axis": o.get("mirror_axis", "x"), "as_is": n_orig, "mirrored": n_mirr})
+    laid = None
     if job.get("plate_parts"):
         try:
-            files = _plate_files(jdir, job["plate_parts"], job["copies"])
+            if "at" in job["plate_parts"][0]:
+                laid = layout.write(jdir, job["plate_parts"], json.loads(pathlib.Path(p["machine"]).read_text()))
+            else:
+                files = _plate_files(jdir, job["plate_parts"], job["copies"])
         except (RuntimeError, ValueError, OSError) as e:
-            _update(job_id, status="failed", error=f"Couldn't make the mirrored part: {e}", finished=time.time())
+            _update(job_id, status="failed", error=f"Couldn't get the parts ready: {e}", finished=time.time())
             return
     for attempt in range(3):
         filament = pathlib.Path(p["filament"])
@@ -285,7 +299,7 @@ def _process(job_id: str) -> None:
             result = slicer.slice_model(
                 model=jdir / job["model_file"], out_dir=jdir / "out",
                 machine=machine_file, process=pathlib.Path(p["process"]),
-                filament=filament, copies=job["copies"], files=files,
+                filament=filament, copies=job["copies"], files=files, laid=laid,
                 extra_args=options.to_args(job["options"]) + ["--curr-bed-type", plate])
             break
         except RuntimeError as e:
@@ -303,8 +317,14 @@ def _process(job_id: str) -> None:
             return
 
     final = jdir / job["output_name"]
+    if laid:
+        layout.names(result["gcode"])
     shutil.move(str(result["gcode"]), final)
     stats = slicer.read_stats(final, jdir / "out")
+    if laid and stats.get("objects") and stats["objects"] != job["parts"]:
+        _update(job_id, status="failed", finished=time.time(),
+                error=f"OrcaSlicer put {stats['objects']} of the {job['parts']} parts on the plate")
+        return
     # The picture the printer's screen (and the job card) shows. OrcaSlicer's
     # command line doesn't write one, so thumbnail.py draws it from the
     # toolpaths. A failure here only means no picture, never a failed slice.
