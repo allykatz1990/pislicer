@@ -20,6 +20,8 @@ No PC needed.
 - **Plates laid out by another program**: MonsterMate's batches decide where every
   part goes and which walls, infill and supports it gets, and Pi Slicer slices
   exactly that.
+- **Into a MonsterMate project**: every finished slice has a link that puts its
+  G-code in a project there, as a new plate or in the place of an old one.
 - **Profile library**: upload print, filament and printer presets exported from
   OrcaSlicer or Anycubic Slicer Next (`.json`, `.zip`, `.orca_printer`,
   `.orca_filament`, `.anycubic_printer`, `.anycubic_filament`) ("ASA high quality", "PLA fast", "ASA with

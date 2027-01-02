@@ -71,6 +71,12 @@ _EDITABLE = {
     # "0" = a plain Moonraker printer (Klipper: Qidi, Sovol, Voron, InfiMech...),
     # and none of those parts are shown or sent. See init_kobra_s1().
     "kobra_s1": "KOBRA_S1",
+    # MonsterMate (github.com/allykatz1990/monstermate), optional: where its page
+    # is, for the "Put in a MonsterMate project" link on a finished slice. On the
+    # same machine nobody has to fill this in: MonsterMate says its port with
+    # every request (main.py, _monstermate), and that is kept in monstermate_port.
+    "monstermate_url": "MONSTERMATE_URL",
+    "monstermate_port": "MONSTERMATE_PORT",
 }
 
 _lock = threading.Lock()

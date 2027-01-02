@@ -1052,3 +1052,28 @@ def test_bad_plates_are_refused():
     up = _plate([("../../evil<b>.stl", 1, 0)]).json()                    # a path in the name goes nowhere
     assert up["parts"][0]["name"] == "evil_b_"
     assert len(list(config.UPLOADS_DIR.iterdir())) == before + 1
+
+
+def test_the_link_to_monstermate():
+    """MonsterMate says its port with its requests; the page then links to it. Settings win."""
+    said = lambda: client.get("/api/features").json()["monstermate"]
+    assert said() == ""
+    for bad in ("0", "99999", "80 evil.example", "//evil", ""):
+        client.get("/api/jobs", headers={"X-MonsterMate-Port": bad})
+    client.get("/api/health", headers={"X-MonsterMate-Port": "9000"})        # open to anyone, so it teaches nothing
+    client.get("/api/nothing", headers={"X-MonsterMate-Port": "9000"})
+    assert said() == ""
+    client.get("/api/jobs", headers={"X-MonsterMate-Port": "8095"})
+    assert said() == "8095" and client.get("/api/settings").json()["settings"]["monstermate_url"] == ""
+    assert client.post("/api/settings", json={"monstermate_url": "javascript:alert(1)"}).status_code == 400
+    client.post("/api/settings", json={"monstermate_url": "http://10.0.0.5:8095/"})
+    assert said() == "http://10.0.0.5:8095"
+    client.post("/api/settings", json={"monstermate_url": "", "app_password_new": "secret"})
+    try:
+        other = TestClient(app)                                              # not logged in
+        assert other.get("/api/jobs", headers={"X-MonsterMate-Port": "9000"}).status_code == 401
+        other.post("/login", data={"password": "wrong"}, headers={"X-MonsterMate-Port": "9000"})
+    finally:
+        client.post("/login", data={"password": "secret"})
+        client.post("/api/settings", json={"app_password_new": ""})
+    assert said() == "8095"

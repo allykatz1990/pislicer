@@ -668,6 +668,8 @@ function jobCard(job) {
        <button class="btn primary big" data-act="release">Keep it anyway</button>`
     : `<a class="btn primary big" style="display:block;text-align:center;text-decoration:none" href="/api/jobs/${job.id}/download" download="${esc(job.gcode)}">Download G-code</a>
        ${canShare ? `<button class="btn big" data-act="share">Save to…</button>` : ""}
+       ${monsterMate() ? `<a class="btn big" style="display:block;text-align:center;text-decoration:none" target="_blank" rel="noopener"
+         href="${esc(monsterMate())}/#slicer=${job.id}">Put in a MonsterMate project</a>` : ""}
        ${S.features.printer.ok ? `${S.features.kobra_s1 ? `
          <div data-slots class="small muted">Reading the ACE slots…</div>
          <label class="small"><input type="checkbox" data-level ${localStorage.getItem("ps_level") === "1" ? "checked" : ""}>
@@ -697,6 +699,13 @@ function jobCard(job) {
       </div>
       ${fixedNote}${mirrorInfo}${fitNote}${spoolNote}${warnBox}${actions}
     </div>`;
+}
+
+// MonsterMate's page, which asks for the project and the plate to replace, and
+// then fetches the file from here itself. "" when this Pi Slicer knows none.
+function monsterMate() {
+  const at = S.features.monstermate || "";
+  return /^\d+$/.test(at) ? `http://${location.hostname}:${at}` : at;
 }
 
 // ACE slot picker for Send and print. The print is fed from the chosen slot
@@ -1157,6 +1166,12 @@ async function renderSettings() {
           Type a single space to go back to it.</p>` : ""}
     </div>
     <div class="card">
+      <b>MonsterMate</b> <span class="small">${f.monstermate ? `<span class="okc">${s.settings.monstermate_url ? "set" : "found"}</span>` : `<span class="muted">off</span>`}</span>
+      <p class="muted small">Optional. Adds "Put in a MonsterMate project" to every finished slice. On the same machine
+        it's found by itself. Otherwise enter the address of its page here.</p>
+      <input id="mm" placeholder="${f.monstermate && !s.settings.monstermate_url ? esc(monsterMate()) : "http://192.168.1.10:8095"}" value="${esc(s.settings.monstermate_url)}">
+    </div>
+    <div class="card">
       <b>Password</b> <span class="small muted">${s.settings.app_password ? "set" : "off"}</span>
       <p class="muted small">Optional. Leave empty to keep the current setting. Type a single space to remove it.</p>
       <input id="pw" type="password" placeholder="New password">
@@ -1178,7 +1193,7 @@ async function renderSettings() {
     } catch (e) { b.textContent = "Test"; toast(e.message, true); }
   });
   $("#save").onclick = async () => {
-    const body = { spoolman_url: $("#sm").value, moonraker_url: $("#mr").value };
+    const body = { spoolman_url: $("#sm").value, moonraker_url: $("#mr").value, monstermate_url: $("#mm").value };
     const pw = $("#pw").value;
     if (pw) body.app_password_new = pw.trim();
     const sshpw = $("#sshpw") ? $("#sshpw").value : "";

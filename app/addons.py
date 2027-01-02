@@ -252,6 +252,8 @@ def features() -> dict:
     return {
         "spoolman": {"configured": sm_set, "ok": sm},
         "printer": {"configured": mr_set, "ok": mr},
+        # A full address from Settings, or only the port: the page then uses the host it was opened with.
+        "monstermate": config.get("monstermate_url") or config.get("monstermate_port"),
         "password": bool(config.get("app_password")),
         "kobra_s1": config.kobra_s1(),
     }

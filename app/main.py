@@ -41,7 +41,7 @@ from fastapi.staticfiles import StaticFiles
 from . import ace, addons, config, jobs, layout, presets, profiles, slicer
 
 STATIC = pathlib.Path(__file__).parent / "static"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
@@ -89,6 +89,22 @@ async def _auth(request: Request, call_next):
     if request.url.path.startswith("/api/"):
         return JSONResponse({"detail": "Log in first"}, status_code=401)
     return RedirectResponse("/login" + _opens(request.query_params.get("upload", "")))
+
+
+@app.middleware("http")
+async def _monstermate(request: Request, call_next):
+    """
+    MonsterMate on this same machine says which port its page is on. Only a port
+    number is taken, never an address, so the link can't lead to another computer.
+    (Added after _auth, so this runs around it: with a password set, a caller
+    that isn't logged in teaches us nothing.)
+    """
+    response = await call_next(request)
+    port = request.headers.get("x-monstermate-port", "")
+    if response.status_code < 400 and re.fullmatch(r"[1-9]\d{1,4}", port) and int(port) < 65536 \
+            and request.url.path.startswith("/api/") and request.url.path != "/api/health" and config.get("monstermate_port") != port:
+        config.save({"monstermate_port": port})
+    return response
 
 
 def _opens(upload: str, start: str = "?") -> str:
@@ -182,7 +198,7 @@ def get_settings():
 @app.post("/api/settings")
 async def set_settings(request: Request):
     body = await request.json()
-    changes = {k: body[k] for k in ("spoolman_url", "moonraker_url") if k in body}
+    changes = {k: body[k] for k in ("spoolman_url", "moonraker_url", "monstermate_url") if k in body}
     if "kobra_s1" in body:
         changes["kobra_s1"] = "1" if body["kobra_s1"] else "0"
     if body.get("moonraker_api_key_new") is not None:
@@ -191,7 +207,7 @@ async def set_settings(request: Request):
         changes["app_password"] = body["app_password_new"]
     if body.get("printer_ssh_password_new") is not None:
         changes["printer_ssh_password"] = body["printer_ssh_password_new"]
-    for k in ("spoolman_url", "moonraker_url"):
+    for k in ("spoolman_url", "moonraker_url", "monstermate_url"):
         v = (changes.get(k) or "").strip()
         if v and not re.match(r"^https?://", v):
             raise HTTPException(400, f"{k.replace('_', ' ')} must start with http:// or https://")
